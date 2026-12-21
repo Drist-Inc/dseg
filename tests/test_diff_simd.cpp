@@ -1,0 +1,214 @@
+#include "kernels.hpp"
+#include <barrier>
+#include <thread>
+
+using namespace test;
+
+namespace {
+    template<class T>
+    using Vec = std::vector<T>;
+
+    struct Results {
+        std::vector<float> masks;
+        std::vector<uint8_t> images;
+        bool operator==(const Results&) const = default;
+        void image(const std::expected<std::span<const uint8_t>, std::string>& out, int n) {
+            CHECK(out);
+            check_image(*out, n);
+            images.insert(images.end(), out->begin(), out->end());
+        }
+        void mask(const std::expected<std::span<const float>, std::string>& out) {
+            CHECK(out);
+            check_mask(*out);
+            masks.insert(masks.end(), out->begin(), out->end());
+        }
+    };
+
+    float compare(const char* label, auto& ref, auto& got, float abs_tol, float rel_tol = 0) {
+        CHECK(ref.size() == got.size() && !ref.empty());
+        float peak = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            float a = ref[i], b = got[i], error = std::abs(a - b);
+            if (!std::isfinite(error) || error > abs_tol + rel_tol * std::abs(a)) {
+                std::fprintf(stderr, "%s[%zu] baseline %.9g, got %.9g, delta %.9g\n", label, i, a, b, error);
+                std::abort();
+            }
+            peak = std::max(peak, error);
+        }
+        return peak;
+    }
+
+    void differential_kernels() {
+        for (int w : {1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 18, 31, 32, 33, 63, 64, 65, 257}) {
+            for (float scale : {0.F, 1.e-40F, 1.F, 64.F}) {
+                std::vector<std::vector<float>> ref;
+                for (auto backend : backends()) {
+                    size_t index = 0;
+                    set_simd_backend_override(backend);
+                    CHECK(active_simd_backend() == backend);
+                    kernels<Vec>(get_effects_ops(), w, w == 1 ? 1 : 9, scale, [&](const char* name, auto output) {
+                        if (backend == SimdBackend::Baseline)
+                            ref.emplace_back(output.begin(), output.end());
+                        else {
+                            CHECK(index < ref.size());
+                            constexpr bool bytes = sizeof(output[0]) == 1;
+                            compare(name, ref[index], output, bytes ? 1.F : 6.e-5F, bytes ? 0.F : 3.e-6F);
+                        }
+                        ++index;
+                    });
+                    CHECK(index == ref.size());
+                }
+            }
+        }
+        std::puts("14 kernels passed across 18 widths, zero, subnormal, noise and high-amplitude inputs");
+    }
+
+    Results inference(std::span<const std::byte> bytes, int frames) {
+        auto seg = Segmenter::create(bytes);
+        CHECK(seg);
+        Results result;
+        Compositor comp;
+        for (int i = 0; i < frames; ++i) {
+            int w = i == 1 ? 1 : 321, h = i == 1 ? 1 : 181, stride = 4 * w + 3;
+            Vec<uint8_t> image(stride * h);
+            pattern(image, i);
+            if (i == 1 || i == 2)
+                std::ranges::fill(image, i == 1 ? 0 : 255);
+            if (i == 3)
+                for (size_t j = 0; j < image.size(); ++j) image[j] = (j / 16) % 2 ? 0 : 255;
+            RgbaView fg{image, w, h, stride};
+            auto mask = (*seg)->process(image, w, h, stride);
+            result.mask(mask);
+            result.image(comp.blur(fg, *mask), w * h);
+            result.image(comp.replace(fg, *mask, {image, 1, 1, 4}), w * h);
+        }
+        return result;
+    }
+
+    Results effects() {
+        Results result;
+        Compositor blur, replace, guide;
+        for (auto [w, h] : {std::pair{1, 1}, {1, 17}, {31, 1}, {7, 15}, {53, 33}, {256, 144}, {641, 359}}) {
+            int stride = 4 * w + 7;
+            Vec<uint8_t> fg(stride * h), bg(103 * 31);
+            pattern(fg, w);
+            pattern(bg, h);
+            RgbaView f{fg, w, h, stride}, b{bg, 25, 31, 103};
+            Vec<float> mask(pixels);
+            for (int frame = 0; frame < 7; ++frame) {
+                for (size_t i = 0; i < pixels; ++i) {
+                    switch (frame) {
+                        case 0:
+                            mask[i] = float(i % 256) / 255;
+                            break;
+                        case 1:
+                            mask[i] += 0.04F;
+                            break;
+                        case 2:
+                            mask[i] = i % 256 > 114 ? 1.F : 0.F;
+                            break;
+                        case 3:
+                            mask[i] = (i % 2 ? 1.F : -1.F) * std::numeric_limits<float>::max();
+                            break;
+                        case 4:
+                            mask[i] = 1.e-40F;
+                            break;
+                        case 5:
+                            mask[i] = 1;
+                            break;
+                        case 6:
+                            mask[i] = float((i * 97) % 113) / 112;
+                            break;
+                    }
+                }
+                if (frame == 4) {
+                    blur.reset();
+                    replace.reset();
+                    guide.reset();
+                }
+                result.mask(guide.refine_mask(f, mask, frame >= 5));
+                result.image(blur.blur(f, mask), w * h);
+                result.image(replace.replace(f, mask, b), w * h);
+                if (w <= 320 && h <= 320)
+                    result.image(blur.blur_background_rgba(f, mask), w * h);
+            }
+        }
+        return result;
+    }
+
+    void check_contracts() {
+        Compositor comp;
+        const uint8_t fg[] = {200, 100, 40, 0}, bg[] = {20, 60, 220, 128};
+        RgbaView f{fg, 1, 1, 4}, b{bg, 1, 1, 4};
+        Vec<float> mask(pixels);
+        auto step = [&](float value, float want) {
+            std::ranges::fill(mask, value);
+            auto m = comp.refine_mask(f, mask);
+            CHECK(m && std::abs((*m)[0] - want) < 1.e-4F);
+        };
+        step(.4F, .4F);
+        step(.44F, .412F);
+        step(.9F, .9F);
+        comp.reset();
+        step(.86F, .86F);
+        for (float a : {0.F, 0.5F, 1.F}) {
+            std::ranges::fill(mask, a);
+            auto image = comp.replace(f, mask, b);
+            CHECK(image && (*image)[3] == 255);
+            for (int c = 0; c < 3; ++c) CHECK(std::abs((*image)[c] - (bg[c] + a * (fg[c] - bg[c]))) <= 1);
+        }
+        for (float bad : {nan_value, INFINITY, -INFINITY}) {
+            mask.back() = bad;
+            CHECK(!comp.blur(f, mask) && !comp.replace(f, mask, b) && !comp.refine_mask(f, mask) &&
+                  !comp.blur_background_rgba(f, mask));
+        }
+        Vec<uint8_t> edge(pixels * 4);
+        for (size_t i = 0; i < pixels; ++i) {
+            mask[i] = i % 256 < 128;
+            edge[4 * i + (mask[i] ? 0 : 2)] = 255;
+        }
+        auto image = comp.blur({edge, 256, 144, 1024}, mask);
+        CHECK(image && (*image)[132 * 4] <= 5 && (*image)[132 * 4 + 2] >= 250);
+        Vec<float> chw(3 * pixels, nan_value);
+        CHECK(Segmenter::resize_input(fg, 1, 1, 4, chw));
+        for (size_t i = 0; i < chw.size(); ++i) CHECK(std::abs(chw[i] - (fg[i / pixels] * 2.F / 255 - 1)) < 1.e-6F);
+        auto seg = Segmenter::create(tiny_model());
+        CHECK(seg);
+        auto projected = (*seg)->process(fg, 1, 1, 4);
+        CHECK(projected && std::abs((*projected)[0] - (chw[0] + .25F)) < 1.e-6F);
+    }
+} // namespace
+
+int main() {
+    differential_kernels();
+    auto bytes = model();
+    Results reference, filtered;
+    for (auto backend : backends()) {
+        set_simd_backend_override(backend);
+        check_contracts();
+        auto prediction = inference(bytes, 4);
+        auto sequence = effects();
+        if (backend == SimdBackend::Baseline) {
+            reference = prediction;
+            filtered = sequence;
+        }
+        float model_delta = compare("inference", reference.masks, prediction.masks, 5.e-4F);
+        float filter_delta = compare("guidance", filtered.masks, sequence.masks, 5.e-4F);
+        float byte_delta = std::max(compare("pipeline", reference.images, prediction.images, 1),
+                                    compare("effects", filtered.images, sequence.images, 1));
+        std::printf("Backend %d max abs delta, model %.8g, guided EMA %.8g, pixels %.0f\n",
+                    int(backend),
+                    model_delta,
+                    filter_delta,
+                    byte_delta);
+        auto expected = inference(bytes, 1);
+        std::barrier gate(4);
+        std::array<std::jthread, 4> threads;
+        for (auto& thread : threads)
+            thread = std::jthread([&] {
+                gate.arrive_and_wait();
+                CHECK(inference(bytes, 1) == expected);
+            });
+    }
+    std::puts("Four concurrent independent pipelines matched serial results exactly on each backend");
+}

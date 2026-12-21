@@ -129,7 +129,8 @@ Emscripten uses SIMD128 and other targets use scalar kernels.
    timings are reported separately.
 5. Python `z3-solver` enables proofs automatically. `DSEG_REQUIRE_Z3=ON`
    fails configuration if the bindings are missing. Proofs cover packed
-   pixels, conversion, exponent checks, stride-2 lane selection, and the
-   exact Q8 subset of blending and rounding. Each proof requires a
-   counterexample for a deliberately incorrect implementation. General
-   floating-point pipeline accuracy is tested numerically.
+   pixels, conversion, exponent checks, `fp16_to_fp32` IEEE-754 decoding,
+   stride-2 lane selection and 16-float load bounds, and the exact Q8 subset
+   of blending and rounding. Each proof requires a counterexample for a
+   deliberately incorrect implementation. General floating-point pipeline
+   accuracy is tested numerically.

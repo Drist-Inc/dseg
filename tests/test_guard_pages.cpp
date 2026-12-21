@@ -71,6 +71,7 @@ namespace {
         for (int p : {124, 126, 128})
             for (auto v : {0x7c00, 0xfc00, 0x7e00}) reject(p, v, 2);
         auto extra = valid;
+        extra.reserve(extra.size() + 32);
         extra.insert(extra.begin() + 72, 32, std::byte{});
         put(extra, 16, 4);
         put(extra, 20, 4);
@@ -88,6 +89,7 @@ namespace {
 
         // Two ReLU results reuse slot 2. A later read must name the current occupant.
         extra = valid;
+        extra.reserve(extra.size() + 32 + 104);
         extra.insert(extra.begin() + 72, 32, std::byte{});
         put(extra, 16, 4);
         put(extra, 20, 3);

@@ -33,6 +33,8 @@ namespace test {
         std::vector result{SimdBackend::Baseline, SimdBackend::Scalar};
         if (cpu_supports_avx2_fma())
             result.push_back(SimdBackend::Avx2);
+        if (cpu_supports_avx512())
+            result.push_back(SimdBackend::Avx512);
         return result;
     }
 

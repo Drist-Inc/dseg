@@ -104,9 +104,9 @@ use a synthetic one-layer graph and the benchmark skips inference.
 `DSEG_ENABLE_SANITIZERS` enables ASan and UBSan together. Use a separate
 build tree for `DSEG_ENABLE_TSAN`.
 
-x86-64 uses an SSE2 baseline. CPUID and XCR0 select a separately compiled
-AVX2+FMA implementation when the CPU and OS support it. ARM64 uses NEON,
-Emscripten uses SIMD128 and other targets use scalar kernels.
+x86-64 uses an SSE2 baseline. CPUID and XCR0 select separately compiled
+AVX2+FMA or AVX-512F+VL implementations when the CPU and OS support them.
+ARM64 uses NEON, Emscripten uses SIMD128 and other targets use scalar kernels.
 
 ### Five validation layers
 

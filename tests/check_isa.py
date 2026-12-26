@@ -258,8 +258,11 @@ def check(args):
                                "get_baseline_ops", "get_scalar_ops"),
     }
     avx = "effects_simd_avx2.cpp.o"
+    avx512 = "effects_simd_avx512.cpp.o"
     if not arm:
         required[avx] = ("get_avx2_ops",)
+        if args.expect_avx512:
+            required[avx512] = ("get_avx512_ops",)
     asm = subprocess.check_output([args.objdump, "-d", args.archive], text=True)
     symbols = defaultdict(set)
     counts = defaultdict(lambda: defaultdict(int))
@@ -304,12 +307,15 @@ def check(args):
             if obj == "effects_simd.cpp.o":
                 need.append("neon")
         else:
-            forbidden += ["bmi", "aes", "vnni_vex", "vnni_evex", "avx512", "sse42"]
-            if obj == avx:
-                need += ["avx2", "fma", "vzeroupper"]
+            forbidden += ["bmi", "aes", "vnni_vex", "vnni_evex", "sse42"]
+            if obj == avx512:
+                need += ["avx512", "fma", "vzeroupper"]
                 forbidden.append("legacy_sse")
+            elif obj == avx:
+                need += ["avx2", "fma", "vzeroupper"]
+                forbidden += ["avx512", "legacy_sse"]
             else:
-                forbidden += ["sse3", "ssse3", "sse41", "avx", "avx2", "fma", "vzeroupper"]
+                forbidden += ["sse3", "ssse3", "sse41", "avx", "avx2", "fma", "avx512", "vzeroupper"]
         for key in need:
             if not c[key]:
                 errors.append(f"{obj} missing {key} instructions")
@@ -330,6 +336,7 @@ if __name__ == "__main__":
     parser.add_argument("--objdump", default="objdump")
     parser.add_argument("--archive")
     parser.add_argument("--arch", choices=("x86_64", "aarch64"), default="x86_64")
+    parser.add_argument("--expect-avx512", action="store_true")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
     if run_self_test():

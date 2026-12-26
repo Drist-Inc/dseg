@@ -305,6 +305,16 @@ namespace dseg::detail {
             for (; i < count; ++i) dst[i] = lerp_f(row0[i], row1[i], wy);
         }
 
+        inline bool is_identity_axis(int width, int bg_w, const int* bg_x0, const float* bg_wx) noexcept {
+            if (bg_w != width)
+                return false;
+            for (int x = 0; x < width; ++x) {
+                if (bg_x0[x] != x || bg_wx[x] != 0.0F)
+                    return false;
+            }
+            return true;
+        }
+
         void composite_blend_avx2(const uint8_t* fg_row,
                                   uint8_t* out_row,
                                   int width,
@@ -317,7 +327,8 @@ namespace dseg::detail {
                                   const float* bg_b,
                                   const int* bg_x0,
                                   const int* bg_x1,
-                                  const float* bg_wx) {
+                                  const float* bg_wx,
+                                  bool bg_identity) {
             const __m256 vzero = _mm256_setzero_ps();
             const __m256 vone = _mm256_set1_ps(1.0F);
             const __m256 v255 = _mm256_set1_ps(255.0F);
@@ -347,65 +358,72 @@ namespace dseg::detail {
                 __m256 alpha = _mm256_fmadd_ps(_mm256_sub_ps(m1, m0), mwx, m0);
                 alpha = _mm256_min_ps(_mm256_max_ps(alpha, vzero), vone);
 
-                const int bx0_0 = bg_x0[x + 0], bx0_1 = bg_x0[x + 1], bx0_2 = bg_x0[x + 2], bx0_3 = bg_x0[x + 3];
-                const int bx0_4 = bg_x0[x + 4], bx0_5 = bg_x0[x + 5], bx0_6 = bg_x0[x + 6], bx0_7 = bg_x0[x + 7];
-                const int bx1_0 = bg_x1[x + 0], bx1_1 = bg_x1[x + 1], bx1_2 = bg_x1[x + 2], bx1_3 = bg_x1[x + 3];
-                const int bx1_4 = bg_x1[x + 4], bx1_5 = bg_x1[x + 5], bx1_6 = bg_x1[x + 6], bx1_7 = bg_x1[x + 7];
-                const __m256 bwx = _mm256_loadu_ps(bg_wx + x);
+                __m256 br, bg, bb;
+                if (bg_identity) {
+                    br = _mm256_loadu_ps(bg_r + x);
+                    bg = _mm256_loadu_ps(bg_g + x);
+                    bb = _mm256_loadu_ps(bg_b + x);
+                } else {
+                    const int bx0_0 = bg_x0[x + 0], bx0_1 = bg_x0[x + 1], bx0_2 = bg_x0[x + 2], bx0_3 = bg_x0[x + 3];
+                    const int bx0_4 = bg_x0[x + 4], bx0_5 = bg_x0[x + 5], bx0_6 = bg_x0[x + 6], bx0_7 = bg_x0[x + 7];
+                    const int bx1_0 = bg_x1[x + 0], bx1_1 = bg_x1[x + 1], bx1_2 = bg_x1[x + 2], bx1_3 = bg_x1[x + 3];
+                    const int bx1_4 = bg_x1[x + 4], bx1_5 = bg_x1[x + 5], bx1_6 = bg_x1[x + 6], bx1_7 = bg_x1[x + 7];
+                    const __m256 bwx = _mm256_loadu_ps(bg_wx + x);
 
-                const __m256 br0 = _mm256_set_ps(bg_r[bx0_7],
-                                                 bg_r[bx0_6],
-                                                 bg_r[bx0_5],
-                                                 bg_r[bx0_4],
-                                                 bg_r[bx0_3],
-                                                 bg_r[bx0_2],
-                                                 bg_r[bx0_1],
-                                                 bg_r[bx0_0]);
-                const __m256 br1 = _mm256_set_ps(bg_r[bx1_7],
-                                                 bg_r[bx1_6],
-                                                 bg_r[bx1_5],
-                                                 bg_r[bx1_4],
-                                                 bg_r[bx1_3],
-                                                 bg_r[bx1_2],
-                                                 bg_r[bx1_1],
-                                                 bg_r[bx1_0]);
-                const __m256 br = _mm256_fmadd_ps(_mm256_sub_ps(br1, br0), bwx, br0);
+                    const __m256 br0 = _mm256_set_ps(bg_r[bx0_7],
+                                                     bg_r[bx0_6],
+                                                     bg_r[bx0_5],
+                                                     bg_r[bx0_4],
+                                                     bg_r[bx0_3],
+                                                     bg_r[bx0_2],
+                                                     bg_r[bx0_1],
+                                                     bg_r[bx0_0]);
+                    const __m256 br1 = _mm256_set_ps(bg_r[bx1_7],
+                                                     bg_r[bx1_6],
+                                                     bg_r[bx1_5],
+                                                     bg_r[bx1_4],
+                                                     bg_r[bx1_3],
+                                                     bg_r[bx1_2],
+                                                     bg_r[bx1_1],
+                                                     bg_r[bx1_0]);
+                    br = _mm256_fmadd_ps(_mm256_sub_ps(br1, br0), bwx, br0);
 
-                const __m256 bg0 = _mm256_set_ps(bg_g[bx0_7],
-                                                 bg_g[bx0_6],
-                                                 bg_g[bx0_5],
-                                                 bg_g[bx0_4],
-                                                 bg_g[bx0_3],
-                                                 bg_g[bx0_2],
-                                                 bg_g[bx0_1],
-                                                 bg_g[bx0_0]);
-                const __m256 bg1 = _mm256_set_ps(bg_g[bx1_7],
-                                                 bg_g[bx1_6],
-                                                 bg_g[bx1_5],
-                                                 bg_g[bx1_4],
-                                                 bg_g[bx1_3],
-                                                 bg_g[bx1_2],
-                                                 bg_g[bx1_1],
-                                                 bg_g[bx1_0]);
-                const __m256 bg = _mm256_fmadd_ps(_mm256_sub_ps(bg1, bg0), bwx, bg0);
+                    const __m256 bg0 = _mm256_set_ps(bg_g[bx0_7],
+                                                     bg_g[bx0_6],
+                                                     bg_g[bx0_5],
+                                                     bg_g[bx0_4],
+                                                     bg_g[bx0_3],
+                                                     bg_g[bx0_2],
+                                                     bg_g[bx0_1],
+                                                     bg_g[bx0_0]);
+                    const __m256 bg1 = _mm256_set_ps(bg_g[bx1_7],
+                                                     bg_g[bx1_6],
+                                                     bg_g[bx1_5],
+                                                     bg_g[bx1_4],
+                                                     bg_g[bx1_3],
+                                                     bg_g[bx1_2],
+                                                     bg_g[bx1_1],
+                                                     bg_g[bx1_0]);
+                    bg = _mm256_fmadd_ps(_mm256_sub_ps(bg1, bg0), bwx, bg0);
 
-                const __m256 bb0 = _mm256_set_ps(bg_b[bx0_7],
-                                                 bg_b[bx0_6],
-                                                 bg_b[bx0_5],
-                                                 bg_b[bx0_4],
-                                                 bg_b[bx0_3],
-                                                 bg_b[bx0_2],
-                                                 bg_b[bx0_1],
-                                                 bg_b[bx0_0]);
-                const __m256 bb1 = _mm256_set_ps(bg_b[bx1_7],
-                                                 bg_b[bx1_6],
-                                                 bg_b[bx1_5],
-                                                 bg_b[bx1_4],
-                                                 bg_b[bx1_3],
-                                                 bg_b[bx1_2],
-                                                 bg_b[bx1_1],
-                                                 bg_b[bx1_0]);
-                const __m256 bb = _mm256_fmadd_ps(_mm256_sub_ps(bb1, bb0), bwx, bb0);
+                    const __m256 bb0 = _mm256_set_ps(bg_b[bx0_7],
+                                                     bg_b[bx0_6],
+                                                     bg_b[bx0_5],
+                                                     bg_b[bx0_4],
+                                                     bg_b[bx0_3],
+                                                     bg_b[bx0_2],
+                                                     bg_b[bx0_1],
+                                                     bg_b[bx0_0]);
+                    const __m256 bb1 = _mm256_set_ps(bg_b[bx1_7],
+                                                     bg_b[bx1_6],
+                                                     bg_b[bx1_5],
+                                                     bg_b[bx1_4],
+                                                     bg_b[bx1_3],
+                                                     bg_b[bx1_2],
+                                                     bg_b[bx1_1],
+                                                     bg_b[bx1_0]);
+                    bb = _mm256_fmadd_ps(_mm256_sub_ps(bb1, bb0), bwx, bb0);
+                }
 
                 const __m256i fg_px = loadu_si256_bytes(fg_row + static_cast<size_t>(x) * 4);
                 const __m256 fg_r = _mm256_cvtepi32_ps(_mm256_and_si256(fg_px, vmask8));
@@ -485,7 +503,8 @@ namespace dseg::detail {
                                  bg_b,
                                  bg_x0,
                                  bg_x1,
-                                 bg_wx);
+                                 bg_wx,
+                                 is_identity_axis(width, bg_w, bg_x0, bg_wx));
         }
 
         void composite_row_from_rgba_avx2(const uint8_t* fg_row,
@@ -544,7 +563,8 @@ namespace dseg::detail {
                                  bg_b,
                                  bg_x0,
                                  bg_x1,
-                                 bg_wx);
+                                 bg_wx,
+                                 is_identity_axis(width, bg_w, bg_x0, bg_wx));
         }
 
         void resize_rgba_to_planar_chw_avx2(const uint8_t* rgba,
@@ -789,6 +809,33 @@ namespace dseg::detail {
                     }
                     for (int ox = 0; ox < x_safe_beg; ++ox) scalar_px(ox);
                     int ox = x_safe_beg;
+                    for (; ox + 16 <= x_safe_end; ox += 16) {
+                        __m256 acc0 = vb;
+                        __m256 acc1 = vb;
+                        const int ix_base0 = ox * 2 - pad_l;
+                        const int ix_base1 = (ox + 8) * 2 - pad_l;
+                        for (int ic = 0; ic < cin; ++ic) {
+                            const float* in_ic = input + static_cast<size_t>(ic) * in_plane;
+                            const float* w_k = w_oc + static_cast<size_t>(ic) * 9;
+                            for (int ky = 0; ky < 3; ++ky) {
+                                const float* r0 =
+                                    in_ic + static_cast<size_t>(iy_base + ky) * static_cast<size_t>(in_w) + ix_base0;
+                                const float* r1 =
+                                    in_ic + static_cast<size_t>(iy_base + ky) * static_cast<size_t>(in_w) + ix_base1;
+                                const __m256 wk0 = _mm256_set1_ps(w_k[ky * 3 + 0]);
+                                const __m256 wk1 = _mm256_set1_ps(w_k[ky * 3 + 1]);
+                                const __m256 wk2 = _mm256_set1_ps(w_k[ky * 3 + 2]);
+                                acc0 = _mm256_fmadd_ps(load_stride2_avx2(r0 + 0), wk0, acc0);
+                                acc1 = _mm256_fmadd_ps(load_stride2_avx2(r1 + 0), wk0, acc1);
+                                acc0 = _mm256_fmadd_ps(load_stride2_avx2(r0 + 1), wk1, acc0);
+                                acc1 = _mm256_fmadd_ps(load_stride2_avx2(r1 + 1), wk1, acc1);
+                                acc0 = _mm256_fmadd_ps(load_stride2_avx2(r0 + 2), wk2, acc0);
+                                acc1 = _mm256_fmadd_ps(load_stride2_avx2(r1 + 2), wk2, acc1);
+                            }
+                        }
+                        _mm256_storeu_ps(out_row + ox, apply_act_avx2(acc0, act));
+                        _mm256_storeu_ps(out_row + ox + 8, apply_act_avx2(acc1, act));
+                    }
                     for (; ox + 8 <= x_safe_end; ox += 8) {
                         __m256 acc = vb;
                         const int ix_base = ox * 2 - pad_l;
@@ -871,6 +918,50 @@ namespace dseg::detail {
                         const float* r2 = in_c + static_cast<size_t>(iy_base + 2) * static_cast<size_t>(in_w);
                         for (int ox = 0; ox < x_safe_beg; ++ox) scalar_px(ox);
                         int ox = x_safe_beg;
+                        for (; ox + 32 <= x_safe_end; ox += 32) {
+                            const int b0 = ox - pad_l;
+                            __m256 a0 = vb, a1 = vb, a2 = vb, a3 = vb;
+                            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(r0 + b0 + 0),  w0, a0);
+                            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(r0 + b0 + 8),  w0, a1);
+                            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(r0 + b0 + 16), w0, a2);
+                            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(r0 + b0 + 24), w0, a3);
+                            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(r0 + b0 + 1),  w1, a0);
+                            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(r0 + b0 + 9),  w1, a1);
+                            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(r0 + b0 + 17), w1, a2);
+                            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(r0 + b0 + 25), w1, a3);
+                            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(r0 + b0 + 2),  w2, a0);
+                            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(r0 + b0 + 10), w2, a1);
+                            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(r0 + b0 + 18), w2, a2);
+                            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(r0 + b0 + 26), w2, a3);
+                            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(r1 + b0 + 0),  w3, a0);
+                            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(r1 + b0 + 8),  w3, a1);
+                            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(r1 + b0 + 16), w3, a2);
+                            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(r1 + b0 + 24), w3, a3);
+                            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(r1 + b0 + 1),  w4, a0);
+                            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(r1 + b0 + 9),  w4, a1);
+                            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(r1 + b0 + 17), w4, a2);
+                            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(r1 + b0 + 25), w4, a3);
+                            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(r1 + b0 + 2),  w5, a0);
+                            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(r1 + b0 + 10), w5, a1);
+                            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(r1 + b0 + 18), w5, a2);
+                            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(r1 + b0 + 26), w5, a3);
+                            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(r2 + b0 + 0),  w6, a0);
+                            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(r2 + b0 + 8),  w6, a1);
+                            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(r2 + b0 + 16), w6, a2);
+                            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(r2 + b0 + 24), w6, a3);
+                            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(r2 + b0 + 1),  w7, a0);
+                            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(r2 + b0 + 9),  w7, a1);
+                            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(r2 + b0 + 17), w7, a2);
+                            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(r2 + b0 + 25), w7, a3);
+                            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(r2 + b0 + 2),  w8, a0);
+                            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(r2 + b0 + 10), w8, a1);
+                            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(r2 + b0 + 18), w8, a2);
+                            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(r2 + b0 + 26), w8, a3);
+                            _mm256_storeu_ps(out_row + ox + 0,  apply_act_avx2(a0, act));
+                            _mm256_storeu_ps(out_row + ox + 8,  apply_act_avx2(a1, act));
+                            _mm256_storeu_ps(out_row + ox + 16, apply_act_avx2(a2, act));
+                            _mm256_storeu_ps(out_row + ox + 24, apply_act_avx2(a3, act));
+                        }
                         for (; ox + 8 <= x_safe_end; ox += 8) {
                             __m256 acc = vb;
                             acc = _mm256_fmadd_ps(_mm256_loadu_ps(r0 + (ox - pad_l) + 0), w0, acc);

@@ -1887,6 +1887,37 @@ namespace dseg::detail {
 #endif
         }
 
+        bool detect_avx512() noexcept {
+#if defined(DSEG_X86_RTCD) && defined(DSEG_HAVE_AVX512) && (defined(__x86_64__) || defined(_M_X64))
+            if (!detect_avx2_fma())
+                return false;
+            uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+#if defined(_MSC_VER)
+            const uint64_t xcr0 = _xgetbv(0);
+            if ((xcr0 & 0xE6u) != 0xE6u)
+                return false;
+            int info[4]{};
+            __cpuidex(info, 7, 0);
+            ebx = static_cast<uint32_t>(info[1]);
+            const bool has_f = (ebx & (1u << 16)) != 0;
+            const bool has_vl = (ebx & (1u << 31)) != 0;
+            return has_f && has_vl;
+#else
+            uint32_t xcr0_lo = 0, xcr0_hi = 0;
+            __asm__ __volatile__(".byte 0x0f, 0x01, 0xd0" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+            if ((xcr0_lo & 0xE6u) != 0xE6u)
+                return false;
+            if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx))
+                return false;
+            const bool has_f = (ebx & (1u << 16)) != 0;
+            const bool has_vl = (ebx & (1u << 31)) != 0;
+            return has_f && has_vl;
+#endif
+#else
+            return false;
+#endif
+        }
+
 #ifdef DSEG_ENABLE_TEST_HOOKS
         constinit std::atomic<SimdBackend> g_override{SimdBackend::Auto};
 #endif
@@ -1894,6 +1925,9 @@ namespace dseg::detail {
 
 #ifdef DSEG_X86_RTCD
     const EffectsOps& get_avx2_ops() noexcept;
+#ifdef DSEG_HAVE_AVX512
+    const EffectsOps& get_avx512_ops() noexcept;
+#endif
 #endif
 
     bool cpu_supports_avx2_fma() noexcept {
@@ -1901,6 +1935,17 @@ namespace dseg::detail {
         int value = supported.load(std::memory_order_acquire);
         if (value == -1) {
             const int detected = detect_avx2_fma();
+            if (supported.compare_exchange_strong(value, detected, std::memory_order_acq_rel))
+                return detected;
+        }
+        return value != 0;
+    }
+
+    bool cpu_supports_avx512() noexcept {
+        static constinit std::atomic<int> supported{-1};
+        int value = supported.load(std::memory_order_acquire);
+        if (value == -1) {
+            const int detected = detect_avx512();
             if (supported.compare_exchange_strong(value, detected, std::memory_order_acq_rel))
                 return detected;
         }
@@ -1923,13 +1968,24 @@ namespace dseg::detail {
         const auto requested = get_simd_backend_override();
         if (requested == SimdBackend::Scalar || requested == SimdBackend::Baseline)
             return requested;
+        if (requested == SimdBackend::Avx2)
+            return cpu_supports_avx2_fma() ? SimdBackend::Avx2 : SimdBackend::Baseline;
+        if (requested == SimdBackend::Avx512)
+            return cpu_supports_avx512() ? SimdBackend::Avx512
+                                         : (cpu_supports_avx2_fma() ? SimdBackend::Avx2 : SimdBackend::Baseline);
 #endif
+        if (cpu_supports_avx512())
+            return SimdBackend::Avx512;
         return cpu_supports_avx2_fma() ? SimdBackend::Avx2 : SimdBackend::Baseline;
     }
 
     const EffectsOps& get_effects_ops() noexcept {
         const auto backend = active_simd_backend();
 #ifdef DSEG_X86_RTCD
+#ifdef DSEG_HAVE_AVX512
+        if (backend == SimdBackend::Avx512)
+            return get_avx512_ops();
+#endif
         if (backend == SimdBackend::Avx2)
             return get_avx2_ops();
 #endif

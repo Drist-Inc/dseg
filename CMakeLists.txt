@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.21)
 project(dseg VERSION 1.0.0 LANGUAGES CXX)
 
 include(cmake/ReproducibleBuild.cmake)
+include(CheckCXXSourceCompiles)
+include(CMakePushCheckState)
 
 option(DSEG_BUILD_TESTS "Build SIMD validation tests" ${PROJECT_IS_TOP_LEVEL})
 option(DSEG_BUILD_BENCH "Build the CPU benchmark" ${PROJECT_IS_TOP_LEVEL})
@@ -51,17 +53,38 @@ if(EMSCRIPTEN)
 elseif(_arch MATCHES "^(x86_64|amd64)$" AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "arm64"
        AND NOT ANDROID_ABI MATCHES "^arm")
     set(_arch x86_64)
+    set(_dseg_have_avx512 FALSE)
     target_sources(dseg PRIVATE src/effects_simd_avx2.cpp)
     target_compile_definitions(dseg PRIVATE DSEG_X86_RTCD=1)
     if(MSVC)
         set_source_files_properties(src/effects_simd_avx2.cpp PROPERTIES COMPILE_OPTIONS /arch:AVX2)
     else()
-        set(_exclude -mno-avx512f -mno-avxvnni -mno-bmi -mno-bmi2 -mno-popcnt -mno-lzcnt
-                     -mno-aes -mno-pclmul -mno-f16c -fno-lto)
+        set(_exclude_common -mno-avxvnni -mno-bmi -mno-bmi2 -mno-popcnt -mno-lzcnt
+                            -mno-aes -mno-pclmul -mno-f16c -fno-lto)
+        set(_exclude -mno-avx512f ${_exclude_common})
         set_source_files_properties(${_baseline} PROPERTIES COMPILE_OPTIONS
             "-march=x86-64;-mno-sse3;-mno-ssse3;-mno-sse4.1;-mno-sse4.2;-mno-avx;-mno-avx2;-mno-fma;${_exclude}")
         set_source_files_properties(src/effects_simd_avx2.cpp PROPERTIES COMPILE_OPTIONS
             "-march=x86-64;-mavx2;-mfma;-mvzeroupper;${_exclude}")
+
+        cmake_push_check_state(RESET)
+        set(CMAKE_REQUIRED_FLAGS "-march=x86-64 -mavx2 -mfma -mavx512f -mavx512vl -mno-avxvnni -mno-bmi -mno-bmi2 -mno-popcnt")
+        check_cxx_source_compiles("
+            #include <immintrin.h>
+            #if !defined(__AVX2__) || !defined(__FMA__) || !defined(__AVX512F__) || !defined(__AVX512VL__)
+            #error missing AVX-512F+VL
+            #endif
+            __m512 f(__m512 a, __m512 b, __m512 c) { return _mm512_fmadd_ps(a, b, c); }
+            int main() { return 0; }
+        " DSEG_CXX_HAS_AVX512)
+        cmake_pop_check_state()
+        if(DSEG_CXX_HAS_AVX512)
+            target_sources(dseg PRIVATE src/effects_simd_avx512.cpp)
+            target_compile_definitions(dseg PRIVATE DSEG_HAVE_AVX512=1)
+            set_source_files_properties(src/effects_simd_avx512.cpp PROPERTIES COMPILE_OPTIONS
+                "-march=x86-64;-mavx2;-mfma;-mavx512f;-mavx512vl;-mvzeroupper;-mno-avxvnni;-mno-bmi;-mno-bmi2;-mno-popcnt;-mno-lzcnt;-mno-aes;-mno-pclmul;-fno-lto")
+            set(_dseg_have_avx512 TRUE)
+        endif()
     endif()
 elseif(_arch STREQUAL "arm64")
     set(_arch aarch64)
@@ -118,9 +141,13 @@ if(DSEG_BUILD_TESTS)
        NOT DSEG_ENABLE_SANITIZERS AND NOT DSEG_ENABLE_TSAN)
         find_program(DSEG_OBJDUMP NAMES objdump llvm-objdump)
         if(Python3_FOUND AND DSEG_OBJDUMP)
-            add_test(NAME dseg_isa_check COMMAND "${Python3_EXECUTABLE}"
+            set(_isa_cmd "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_isa.py" --arch "${_arch}"
                 --objdump "${DSEG_OBJDUMP}" --archive $<TARGET_FILE:dseg>)
+            if(_dseg_have_avx512)
+                list(APPEND _isa_cmd --expect-avx512)
+            endif()
+            add_test(NAME dseg_isa_check COMMAND ${_isa_cmd})
         else()
             message(WARNING "ISA checks require Python and objdump")
         endif()

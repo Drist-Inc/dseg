@@ -20,12 +20,17 @@ namespace {
     bool enforce = false;
 
     void measure(const char* label, int iterations, double minimum, auto run) {
-        const int count = cpu_supports_avx2_fma() ? 2 : 1;
-        std::array<double, 3> samples[2]{};
+        std::vector<SimdBackend> archs{SimdBackend::Baseline};
+        if (cpu_supports_avx2_fma())
+            archs.push_back(SimdBackend::Avx2);
+        if (cpu_supports_avx512())
+            archs.push_back(SimdBackend::Avx512);
+        const size_t count = archs.size();
+        std::array<double, 3> samples[3]{};
         for (int round = 0; round < 3; ++round)
-            for (int j = 0; j < count; ++j) {
-                const int arch = (j + round) % count;
-                set_simd_backend_override(arch ? SimdBackend::Avx2 : SimdBackend::Baseline);
+            for (size_t j = 0; j < count; ++j) {
+                const size_t idx = (j + static_cast<size_t>(round)) % count;
+                set_simd_backend_override(archs[idx]);
                 const auto& ops = get_effects_ops();
                 double sum = 0;
                 for (int i = 0; i < 5; ++i) sum += run(ops, i);
@@ -33,16 +38,25 @@ namespace {
                 for (int i = 0; i < iterations; ++i) sum += run(ops, i);
                 const double elapsed = now_us() - start;
                 CHECK(elapsed > 0 && std::isfinite(elapsed) && std::isfinite(sum));
-                samples[arch][round] = elapsed / iterations;
+                samples[idx][round] = elapsed / iterations;
                 sink = sum;
             }
-        for (auto& series : samples) std::ranges::sort(series);
+        for (size_t i = 0; i < count; ++i) std::ranges::sort(samples[i]);
         std::printf("%-24s %12.2f", label, samples[0][1]);
-        if (count == 2) {
+        if (count >= 2) {
             const double speedup = samples[0][1] / samples[1][1];
             std::printf(" %12.2f %8.2fx", samples[1][1], speedup);
             if (enforce && speedup < minimum) {
-                std::fprintf(stderr, "[FAIL] %s %.3fx below %.2fx\n", label, speedup, minimum);
+                std::fprintf(stderr, "[FAIL] %s AVX2 %.3fx below %.2fx\n", label, speedup, minimum);
+                failed = true;
+            }
+        }
+        if (count >= 3) {
+            const double sp512 = samples[0][1] / samples[2][1];
+            const double vs_avx2 = samples[1][1] / samples[2][1];
+            std::printf(" %12.2f %8.2fx (%4.2fx)", samples[2][1], sp512, vs_avx2);
+            if (enforce && sp512 < minimum) {
+                std::fprintf(stderr, "[FAIL] %s AVX-512 %.3fx below %.2fx\n", label, sp512, minimum);
                 failed = true;
             }
         }
@@ -67,7 +81,11 @@ int main(int argc, char** argv) {
         for (float& x : *buffer) x = float(rng() % 1000) / 1000.F;
     Compositor comp;
     std::puts("1080p CPU microseconds/call, median of 3 interleaved rounds, 5 warmups per round");
-    std::printf("%-24s %12s %12s %9s\n", "Workload", "Baseline", "AVX2+FMA", "Speedup");
+    if (cpu_supports_avx512())
+        std::printf("%-24s %12s %12s %9s %12s %16s\n",
+                    "Workload", "Baseline", "AVX2+FMA", "vs Base", "AVX-512", "vs Base (vs2)");
+    else
+        std::printf("%-24s %12s %12s %9s\n", "Workload", "Baseline", "AVX2+FMA", "Speedup");
     measure("1x1 conv 32 to 64", 100, 1.35, [&](const EffectsOps& ops, int i) {
         ops.conv1x1_nchw(input.data(), weights.data(), nullptr, out.data(), 32, 64, 64 * 36, FusedActivation::Relu);
         return out[i];

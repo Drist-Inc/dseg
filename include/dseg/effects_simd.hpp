@@ -11,6 +11,7 @@ namespace dseg::detail {
         Scalar = 0,
         Baseline = 1, // SSE2 on x86_64, NEON on arm64, SIMD128 on wasm32, scalar elsewhere
         Avx2 = 2,     // x86_64 AVX2 + FMA
+        Avx512 = 3,   // x86_64 AVX-512F + AVX-512VL + AVX2 + FMA
     };
 
     enum class FusedActivation : uint8_t
@@ -159,6 +160,7 @@ namespace dseg::detail {
 
     // Runtime CPU detection (lock-free cached).
     bool cpu_supports_avx2_fma() noexcept;
+    bool cpu_supports_avx512() noexcept;
 
     // Active dispatch table (respects test override if set).
     const EffectsOps& get_effects_ops() noexcept;

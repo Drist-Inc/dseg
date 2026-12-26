@@ -163,7 +163,8 @@ if(DSEG_BUILD_TESTS)
         if(Python3_FOUND AND DSEG_OBJDUMP)
             set(_isa_cmd "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_isa.py" --arch "${_arch}"
-                --objdump "${DSEG_OBJDUMP}" --archive $<TARGET_FILE:dseg>)
+                --objdump "${DSEG_OBJDUMP}" --archive $<TARGET_FILE:dseg>
+                --dispatch-source "${CMAKE_CURRENT_SOURCE_DIR}/src/effects_simd.cpp")
             if(_dseg_have_avx512)
                 list(APPEND _isa_cmd --expect-avx512)
             endif()
@@ -176,8 +177,12 @@ if(DSEG_BUILD_TESTS)
         endif()
     endif()
     if(_z3_rc STREQUAL "0")
-        add_test(NAME dseg_z3_simd COMMAND "${Python3_EXECUTABLE}"
+        set(_z3_cmd "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_simd_z3.py")
+        if(DSEG_OBJDUMP AND NOT DSEG_ENABLE_SANITIZERS AND NOT DSEG_ENABLE_TSAN)
+            list(APPEND _z3_cmd --objdump "${DSEG_OBJDUMP}" --archive $<TARGET_FILE:dseg>)
+        endif()
+        add_test(NAME dseg_z3_simd COMMAND ${_z3_cmd})
     endif()
 endif()
 

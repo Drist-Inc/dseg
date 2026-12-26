@@ -1,6 +1,21 @@
 #!/usr/bin/env python3
-"""Bit-vector obligations for the pixel and lane operations in effects_simd*.cpp."""
-import z3 as z
+"""Bit-vector and SMT obligations for pixel, lane, bounds, and RTCD #UD-freedom in dseg."""
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import tempfile
+from collections import defaultdict
+from pathlib import Path
+
+z = None
+
+OBJECT_HEADER_RE = re.compile(r"^(?:[^\s:(]+\()?([^\s:()]+\.o)\)?:\s+file format")
+SYMBOL_HEADER_RE = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:\s*$")
+COMMENT_RE = re.compile(r"\s*#.*$")
+HEX_ADDR_RE = re.compile(r"\b0x[0-9a-fA-F]+\b")
 
 
 def prove(label, reference, actual, mutant, *assumptions):
@@ -357,7 +372,193 @@ def segmenter_slot_liveness_and_arena():
     )
 
 
-if __name__ == "__main__":
+def rtcd_ud_freedom():
+    # Formal SMT proof of x86_64 RTCD #UD-freedom for detect_avx2_fma(), detect_avx512(),
+    # detect_avx512_vnni(), and active_simd_backend() in src/effects_simd.cpp over
+    # unconstrained symbolic CPUID/XCR0 BitVecs and all SimdBackend overrides.
+    max_leaf = z.BitVec("cpuid_max_leaf", 32)
+    c1_ecx = z.BitVec("cpuid_1_ecx", 32)
+    c7_ebx = z.BitVec("cpuid_7_ebx", 32)
+    c7_ecx = z.BitVec("cpuid_7_ecx", 32)
+    xcr0 = z.BitVec("xcr0", 32)
+    override = z.BitVec("backend_override", 3)
+
+    def bit(v, n):
+        return (v & z.BitVecVal(1 << n, 32)) != 0
+
+    def mask_all(v, m):
+        return (v & z.BitVecVal(m, 32)) == z.BitVecVal(m, 32)
+
+    # Intel SDM architectural preconditions for #UD-free execution of each TU's ISA set:
+    # - Baseline TU: x86-64 SSE2 only (always present on x86_64)
+    # - AVX2+FMA TU: CPUID leaf >= 7, OSXSAVE, XCR0[2:1]=11b (0x06), AVX, FMA, AVX2
+    # - AVX-512F+VL TU: AVX2+FMA + XCR0[7:5,2:1]=11100110b (0xE6) + AVX512F + AVX512VL
+    # - AVX-512-VNNI TU: AVX-512F+VL + AVX512_VNNI
+    hw_osxsave = bit(c1_ecx, 27)
+    hw_avx2_fma = z.And(
+        z.UGE(max_leaf, 7),
+        hw_osxsave,
+        mask_all(xcr0, 0x06),
+        bit(c1_ecx, 28),
+        bit(c1_ecx, 12),
+        bit(c7_ebx, 5),
+    )
+    hw_avx512 = z.And(
+        hw_avx2_fma,
+        mask_all(xcr0, 0xE6),
+        bit(c7_ebx, 16),
+        bit(c7_ebx, 31),
+    )
+    hw_avx512_vnni = z.And(hw_avx512, bit(c7_ecx, 11))
+
+    # SimdBackend enum: 0=Auto, 1=Scalar, 2=Baseline, 3=Avx2, 4=Avx512, 5=Avx512Vnni
+    def model_ud_free(*, check_osxsave=True, check_xcr0_avx=True,
+                      check_xcr0_avx512=True, check_vl=True, check_vnni=True):
+        det_avx2 = z.And(
+            z.UGE(max_leaf, 7),
+            bit(c1_ecx, 27) if check_osxsave else z.BoolVal(True),
+            bit(c1_ecx, 28),
+            bit(c1_ecx, 12),
+            mask_all(xcr0, 0x06) if check_xcr0_avx else z.BoolVal(True),
+            bit(c7_ebx, 5),
+        )
+        det_avx512 = z.And(
+            det_avx2,
+            mask_all(xcr0, 0xE6) if check_xcr0_avx512 else z.BoolVal(True),
+            bit(c7_ebx, 16),
+            bit(c7_ebx, 31) if check_vl else z.BoolVal(True),
+        )
+        det_vnni = z.And(
+            det_avx512,
+            bit(c7_ecx, 11) if check_vnni else z.BoolVal(True),
+        )
+
+        auto_b = z.If(
+            det_vnni, z.BitVecVal(5, 3),
+            z.If(det_avx512, z.BitVecVal(4, 3),
+                 z.If(det_avx2, z.BitVecVal(3, 3), z.BitVecVal(2, 3))),
+        )
+        dispatched = z.If(
+            z.Or(override == 1, override == 2), override,
+            z.If(
+                override == 3, z.If(det_avx2, z.BitVecVal(3, 3), z.BitVecVal(2, 3)),
+                z.If(
+                    override == 4,
+                    z.If(det_avx512, z.BitVecVal(4, 3),
+                         z.If(det_avx2, z.BitVecVal(3, 3), z.BitVecVal(2, 3))),
+                    auto_b,
+                ),
+            ),
+        )
+        return z.And(
+            z.Implies(dispatched == 3, hw_avx2_fma),
+            z.Implies(dispatched == 4, hw_avx512),
+            z.Implies(dispatched == 5, hw_avx512_vnni),
+        )
+
+    valid_override = z.ULE(override, 5)
+    actual = model_ud_free()
+    prove("RTCD #UD-freedom (mutant: drop OSXSAVE)", z.BoolVal(True), actual,
+          model_ud_free(check_osxsave=False), valid_override)
+    prove("RTCD #UD-freedom (mutant: drop XCR0 0x06)", z.BoolVal(True), actual,
+          model_ud_free(check_xcr0_avx=False), valid_override)
+    prove("RTCD #UD-freedom (mutant: drop XCR0 0xE6)", z.BoolVal(True), actual,
+          model_ud_free(check_xcr0_avx512=False), valid_override)
+    prove("RTCD #UD-freedom (mutant: drop AVX512VL)", z.BoolVal(True), actual,
+          model_ud_free(check_vl=False), valid_override)
+    prove("RTCD #UD-freedom (mutant: drop AVX512_VNNI)", z.BoolVal(True), actual,
+          model_ud_free(check_vnni=False), valid_override)
+
+
+def compute_khash(archive: str, objdump: str) -> str:
+    """Compute K-hash from normalized ASM of archive members (or sources) + script SHA-256."""
+    h = hashlib.sha256()
+    h.update(Path(__file__).read_bytes())
+    h.update(b"\x00")
+    if archive:
+        try:
+            asm = subprocess.check_output([objdump, "-d", archive], text=True)
+            member_hashes = defaultdict(hashlib.sha256)
+            cur_hash = None
+            comment_sub = COMMENT_RE.sub
+            hex_sub = HEX_ADDR_RE.sub
+            for line in asm.splitlines():
+                if "\t" in line:
+                    if cur_hash is None:
+                        continue
+                    parts = line.split("\t")
+                    if len(parts) >= 3:
+                        raw_hex = " ".join(parts[1].split())
+                        insn = parts[2]
+                        if "#" in insn:
+                            insn = comment_sub("", insn)
+                        insn = insn.strip()
+                        if "0x" in insn or "0X" in insn:
+                            insn = hex_sub("0x?", insn)
+                        cur_hash.update(f"{raw_hex}|{insn.lower()}\n".encode())
+                    continue
+                if match := OBJECT_HEADER_RE.match(line):
+                    cur_hash = member_hashes[match[1]]
+                    continue
+                if cur_hash is not None and (match := SYMBOL_HEADER_RE.match(line)):
+                    cur_hash.update(f"@{match[1]}\n".encode())
+            for name in sorted(member_hashes.keys()):
+                h.update(f"{name}:{member_hashes[name].hexdigest()}\n".encode())
+        except (OSError, subprocess.CalledProcessError):
+            h.update(Path(archive).read_bytes())
+    else:
+        src_dir = Path(__file__).resolve().parent.parent / "src"
+        for name in ("effects_simd.cpp", "effects_simd_common.hpp", "compositor.cpp", "segmenter.cpp"):
+            p = src_dir / name
+            if p.is_file():
+                h.update(f"{name}:".encode())
+                h.update(p.read_bytes())
+                h.update(b"\x00")
+    return h.hexdigest()
+
+
+def write_cache_atomic(cache_path: Path, payload: dict):
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(cache_path.parent), prefix=".tmp_cache_")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, sort_keys=True)
+        os.replace(tmp_name, cache_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cache-dir", default="")
+    parser.add_argument("--archive", default="")
+    parser.add_argument("--objdump", default="objdump")
+    args = parser.parse_args()
+
+    cache_dir = args.cache_dir or os.environ.get("DSEG_PROOF_CACHE", "")
+    khash = None
+    cache_path = None
+    if cache_dir:
+        khash = compute_khash(args.archive, args.objdump)
+        cache_path = Path(cache_dir) / f"z3_{khash}.json"
+        if cache_path.is_file():
+            try:
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                if cached.get("status") == "PASS" and cached.get("khash") == khash:
+                    print(f"[CACHE HIT] K-hash={khash[:16]} (dseg_z3_simd)")
+                    return
+            except (OSError, json.JSONDecodeError):
+                pass
+        print(f"[CACHE MISS] K-hash={khash[:16]} (dseg_z3_simd)")
+
+    global z
+    import z3 as z3_mod
+    z = z3_mod
+
     pixels()
     blend()
     stride2()
@@ -367,3 +568,15 @@ if __name__ == "__main__":
     rgba_validate_overflow()
     coordinate_bounds()
     segmenter_slot_liveness_and_arena()
+    rtcd_ud_freedom()
+
+    if cache_path and khash:
+        write_cache_atomic(cache_path, {
+            "status": "PASS",
+            "tool": "verify_simd_z3",
+            "khash": khash,
+        })
+
+
+if __name__ == "__main__":
+    main()

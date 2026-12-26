@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Check raw x86 instruction prefixes, SIMD boundaries and symbols in libdseg.a.
+"""Check raw x86 instruction prefixes, SIMD boundaries, dispatch contract, and symbols in libdseg.a.
 
 The GNU/LLVM objdump classifier and mutation tests are adapted from RNNoise.
 """
 
 import argparse
 import hashlib
+import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from collections import defaultdict
+from pathlib import Path
 
 # Matches both GNU ("obj.o: file format ...") and LLVM ("lib.a(obj.o): file format ...")
 OBJECT_HEADER_RE = re.compile(r"^(?:[^\s:(]+\()?([^\s:()]+\.o)\)?:\s+file format")
@@ -54,8 +58,71 @@ AVX512_ONLY_PREFIXES = (
     "vexpand", "vscatter", "vpmovm2", "vpmovb2m", "vpmovw2m", "vpmovd2m",
     "vpmovq2m", "vrcp14", "vrsqrt14", "vscalef", "vrndscale", "valign",
     "vdbpsadbw", "vmovdqu8", "vmovdqu16", "vmovdqu32", "vmovdqu64",
-    "vmovdqa32", "vmovdqa64",
+    "vmovdqa32", "vmovdqa64", "vfpclass", "vrange", "vreduce",
 )
+
+# Instructions introduced exclusively by AVX-512BW (never in AVX-512F+VL).
+AVX512BW_ONLY_MNEMONICS = {
+    "vmovdqu8", "vmovdqu16", "vdbpsadbw",
+    "vpmovm2b", "vpmovm2w", "vpmovb2m", "vpmovw2m",
+    "vpmovwb", "vpmovswb", "vpmovuswb",
+    "vpermw", "vpermt2w", "vpermi2w",
+    "vpsllvw", "vpsrlvw", "vpsravw",
+    "vptestmb", "vptestmw", "vptestnmb", "vptestnmw",
+    "vpcmpb", "vpcmpub", "vpcmpw", "vpcmpuw",
+    "vpblendmb", "vpblendmw",
+    # 32/64-bit opmask operations (AVX-512F only defines 16-bit k*w)
+    "kandd", "kandq", "kandnd", "kandnq",
+    "kord", "korq", "kxord", "kxorq", "kxnord", "kxnorq",
+    "knotd", "knotq", "kmovd", "kmovq",
+    "kshiftld", "kshiftlq", "kshiftrd", "kshiftrq",
+    "kortestd", "kortestq", "ktestd", "ktestq",
+    "kaddd", "kaddq", "kunpckwd", "kunpckdq",
+}
+
+# Byte/word SIMD mnemonics that are VEX in AVX2 but require AVX-512BW when EVEX-encoded.
+AVX512BW_EVEX_MNEMONICS = {
+    "vpshufb", "vpmaddubsw", "vpmaddwd",
+    "vpmullw", "vpmulhw", "vpmulhuw", "vpmulhrsw",
+    "vpaddb", "vpaddw", "vpaddsb", "vpaddsw", "vpaddusb", "vpaddusw",
+    "vpsubb", "vpsubw", "vpsubsb", "vpsubsw", "vpsubusb", "vpsubusw",
+    "vpavgb", "vpavgw", "vpabsb", "vpabsw", "vpsadbw",
+    "vpmaxsb", "vpmaxsw", "vpmaxub", "vpmaxuw",
+    "vpminsb", "vpminsw", "vpminub", "vpminuw",
+    "vpacksswb", "vpackuswb", "vpackssdw", "vpackusdw",
+    "vpunpcklbw", "vpunpckhbw", "vpunpcklwd", "vpunpckhwd",
+    "vpcmpeqb", "vpcmpeqw", "vpcmpgtb", "vpcmpgtw",
+    "vpshufhw", "vpshuflw", "vpalignr",
+    "vpsllw", "vpsrlw", "vpsraw", "vpslldq", "vpsrldq",
+    "vpbroadcastb", "vpbroadcastw",
+    "vpmovsxbw", "vpmovzxbw",
+}
+
+# Instructions introduced exclusively by AVX-512DQ (never in AVX-512F+VL).
+AVX512DQ_ONLY_MNEMONICS = {
+    "vpmullq",
+    "vfpclassps", "vfpclasspd", "vfpclassss", "vfpclasssd",
+    "vrangeps", "vrangepd", "vrangess", "vrangesd",
+    "vreduceps", "vreducepd", "vreducess", "vreducesd",
+    "vcvtqq2ps", "vcvtqq2pd", "vcvtuqq2ps", "vcvtuqq2pd",
+    "vcvtps2qq", "vcvtpd2qq", "vcvtps2uqq", "vcvtpd2uqq",
+    "vcvttps2qq", "vcvttpd2qq", "vcvttps2uqq", "vcvttpd2uqq",
+    "vpmovm2d", "vpmovm2q", "vpmovd2m", "vpmovq2m",
+    "vbroadcastf32x2", "vbroadcastf32x8", "vbroadcastf64x2",
+    "vbroadcasti32x2", "vbroadcasti32x8", "vbroadcasti64x2",
+    "vextractf32x8", "vextractf64x2", "vextracti32x8", "vextracti64x2",
+    "vinsertf32x8", "vinsertf64x2", "vinserti32x8", "vinserti64x2",
+    # 8-bit opmask operations plus kaddw/ktestw
+    "kandb", "kandnb", "korb", "kxorb", "kxnorb", "knotb", "kmovb",
+    "kshiftlb", "kshiftrb", "kortestb", "ktestb", "ktestw", "kaddb", "kaddw",
+}
+
+# Float bitwise mnemonics that are VEX in AVX but require AVX-512DQ when EVEX-encoded
+# (AVX-512F uses integer vpandd/vpord/vpxord instead).
+AVX512DQ_EVEX_MNEMONICS = {
+    "vandps", "vandpd", "vandnps", "vandnpd",
+    "vorps", "vorpd", "vxorps", "vxorpd",
+}
 
 SSE3_MNEMONICS = {
     "addsubpd", "addsubps",
@@ -125,6 +192,7 @@ LEGACY_PREFIX_BYTES = {
 
 AARCH64_NEON_OP_RE = re.compile(r"\bv\d+\.(?:16b|8b|8h|4h|4s|2s|2d)\b")
 
+
 def decode_encoding_prefix(raw_bytes):
     """Return ('evex'|'vex'|'legacy') from raw x86_64 instruction bytes."""
     i = 0
@@ -164,7 +232,11 @@ def classify_x86(raw_bytes, mnemonic: str, operands: str, prefix: str = ""):
         or bool(ZMM_RE.search(ops))
         or bool(EVEX_OP_RE.search(ops))
         or mn.startswith(AVX512_ONLY_PREFIXES)
+        or mn in AVX512BW_ONLY_MNEMONICS
+        or mn in AVX512DQ_ONLY_MNEMONICS
     )
+    is_avx512bw = (mn in AVX512BW_ONLY_MNEMONICS) or (is_evex and mn in AVX512BW_EVEX_MNEMONICS)
+    is_avx512dq = (mn in AVX512DQ_ONLY_MNEMONICS) or (is_evex and mn in AVX512DQ_EVEX_MNEMONICS)
     is_vex = (enc == "vex")
     is_vnni = (mn in VNNI_MNEMONICS)
     is_vnni_vex = is_vnni and is_vex and not is_evex
@@ -196,6 +268,8 @@ def classify_x86(raw_bytes, mnemonic: str, operands: str, prefix: str = ""):
         "vnni_vex": is_vnni_vex,
         "vnni_evex": is_vnni_evex,
         "avx512": is_evex,
+        "avx512bw": is_avx512bw,
+        "avx512dq": is_avx512dq,
         "legacy_sse": is_legacy_sse,
         "vzeroupper": is_vzeroupper,
     }
@@ -208,14 +282,161 @@ def normalize_insn_for_sig(mnemonic: str, operands: str) -> str:
     return f"{mnemonic.lower()} {clean_ops}".strip()
 
 
+def extract_cpp_function(source: str, func_name: str):
+    """Extract the brace-delimited body of a C++ function from source text."""
+    m = re.search(rf"\bbool\s+{re.escape(func_name)}\s*\([^)]*\)[^{{]*\{{", source)
+    if not m:
+        return None
+    depth = 0
+    start = m.end() - 1
+    for i in range(start, len(source)):
+        ch = source[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start:i + 1]
+    return None
+
+
+def check_dispatch_contract(source: str, expect_avx512: bool, expect_avx512_vnni: bool):
+    """Verify src/effects_simd.cpp CPUID/XCR0 checks match the compiled TU ISA sets."""
+    errors = []
+
+    avx2_body = extract_cpp_function(source, "detect_avx2_fma")
+    if not avx2_body:
+        return ["dispatch source missing detect_avx2_fma()"]
+    avx2_reqs = [
+        ("max_leaf < 7", r"max_leaf\s*<\s*7"),
+        ("OSXSAVE (CPUID.1:ECX[27])", r"1u\s*<<\s*27"),
+        ("AVX (CPUID.1:ECX[28])", r"1u\s*<<\s*28"),
+        ("FMA (CPUID.1:ECX[12])", r"1u\s*<<\s*12"),
+        ("XCR0 0x06 (XMM+YMM)", r"0x0?6u"),
+        ("AVX2 (CPUID.7.0:EBX[5])", r"1u\s*<<\s*5"),
+    ]
+    for label, pat in avx2_reqs:
+        if not re.search(pat, avx2_body, re.IGNORECASE):
+            errors.append(f"detect_avx2_fma() missing required check: {label}")
+
+    if expect_avx512:
+        avx512_body = extract_cpp_function(source, "detect_avx512")
+        if not avx512_body:
+            errors.append("dispatch source missing detect_avx512()")
+        else:
+            avx512_reqs = [
+                ("detect_avx2_fma() chain", r"detect_avx2_fma\s*\(\s*\)"),
+                ("XCR0 0xE6 (XMM+YMM+opmask+ZMM)", r"0x[eE]6u"),
+                ("AVX512F (CPUID.7.0:EBX[16])", r"1u\s*<<\s*16"),
+                ("AVX512VL (CPUID.7.0:EBX[31])", r"1u\s*<<\s*31"),
+            ]
+            for label, pat in avx512_reqs:
+                if not re.search(pat, avx512_body):
+                    errors.append(f"detect_avx512() missing required check: {label}")
+
+    if expect_avx512_vnni:
+        vnni_body = extract_cpp_function(source, "detect_avx512_vnni")
+        if not vnni_body:
+            errors.append("dispatch source missing detect_avx512_vnni()")
+        else:
+            vnni_reqs = [
+                ("detect_avx512() chain", r"detect_avx512\s*\(\s*\)"),
+                ("AVX512_VNNI (CPUID.7.0:ECX[11])", r"1u\s*<<\s*11"),
+            ]
+            for label, pat in vnni_reqs:
+                if not re.search(pat, vnni_body):
+                    errors.append(f"detect_avx512_vnni() missing required check: {label}")
+
+    return errors
+
+
+def compute_asm_khash(asm_text: str, extra_chunks):
+    """Compute a deterministic K-hash over normalized ASM of archive members and inputs."""
+    member_hashes = defaultdict(hashlib.sha256)
+    obj = None
+    cur_hash = None
+    comment_sub = COMMENT_RE.sub
+    hex_sub = HEX_ADDR_RE.sub
+    for line in asm_text.splitlines():
+        if "\t" in line:
+            if cur_hash is None:
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 3:
+                raw_hex = " ".join(parts[1].split())
+                insn = parts[2]
+                if "#" in insn:
+                    insn = comment_sub("", insn)
+                insn = insn.strip()
+                if "0x" in insn or "0X" in insn:
+                    insn = hex_sub("0x?", insn)
+                cur_hash.update(f"{raw_hex}|{insn.lower()}\n".encode())
+            continue
+        if match := OBJECT_HEADER_RE.match(line):
+            obj = match[1]
+            cur_hash = member_hashes[obj]
+            continue
+        if cur_hash is not None and (match := SYMBOL_HEADER_RE.match(line)):
+            cur_hash.update(f"@{match[1]}\n".encode())
+
+    h = hashlib.sha256()
+    for chunk in extra_chunks:
+        h.update(chunk)
+        h.update(b"\x00")
+    for name in sorted(member_hashes.keys()):
+        h.update(f"{name}:{member_hashes[name].hexdigest()}\n".encode())
+    return h.hexdigest()
+
+
+def write_cache_atomic(cache_path: Path, payload: dict):
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(cache_path.parent), prefix=".tmp_cache_")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, sort_keys=True)
+        os.replace(tmp_name, cache_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def run_self_test() -> int:
-    """Verify classify_x86 on synthetic raw-byte mutants (fail-closed checker sanity)."""
+    """Verify classify_x86 and dispatch contract checks on synthetic raw-byte mutants."""
     cases = [
-        ("avx2", [0xc5, 0xfd, 0xdb, 0xc1], "vpand", "%ymm1,%ymm0,%ymm0", "", {"avx2": True}),
+        ("avx2", [0xc5, 0xfd, 0xdb, 0xc1], "vpand", "%ymm1,%ymm0,%ymm0", "",
+         {"avx2": True, "avx512": False, "avx512bw": False, "avx512dq": False}),
+        ("avx2_vpshufb_vex", [0xc4, 0xe2, 0x7d, 0x00, 0xc1], "vpshufb", "%ymm1,%ymm0,%ymm0", "",
+         {"avx": True, "avx512": False, "avx512bw": False, "avx512dq": False}),
         ("prefix_evex", [0x67, 0x62, 0xf1, 0x7c, 0x28, 0x10, 0x00], "vmovups", "(%eax),%ymm0", "",
-         {"avx512": True, "avx2": False}),
-        ("evex_vnni", [0x62, 0xF2, 0x75, 0x28, 0x51, 0x01], "vpdpbusds", "(%rcx),%ymm1,%ymm0", "",
-         {"vnni_evex": True, "avx512": True, "vnni_vex": False, "avx": True, "legacy_sse": False}),
+         {"avx512": True, "avx2": False, "avx512bw": False, "avx512dq": False}),
+        ("avx512f_vfmadd231ps", [0x62, 0xf2, 0x7d, 0x48, 0xb8, 0xc1], "vfmadd231ps", "%zmm1,%zmm0,%zmm0", "",
+         {"avx512": True, "fma": True, "avx512bw": False, "avx512dq": False, "vnni_evex": False}),
+        ("avx512f_vpxord", [0x62, 0xf1, 0x7d, 0x48, 0xef, 0xc1], "vpxord", "%zmm1,%zmm0,%zmm0", "",
+         {"avx512": True, "avx512bw": False, "avx512dq": False}),
+        ("avx512f_kmovw", [0xc5, 0xf8, 0x92, 0xc0], "kmovw", "%eax,%k0", "",
+         {"avx512": True, "avx512bw": False, "avx512dq": False}),
+        ("avx512bw_vpshufb", [0x62, 0xf2, 0x7d, 0x48, 0x00, 0xc1], "vpshufb", "%zmm1,%zmm0,%zmm0", "",
+         {"avx512": True, "avx512bw": True, "avx512dq": False, "vnni_evex": False}),
+        ("avx512bw_vpmaddubsw", [0x62, 0xf2, 0x7d, 0x48, 0x04, 0xc1], "vpmaddubsw", "%zmm1,%zmm0,%zmm0", "",
+         {"avx512": True, "avx512bw": True, "avx512dq": False}),
+        ("avx512bw_vmovdqu8", [0x62, 0xf1, 0x7f, 0x48, 0x6f, 0x00], "vmovdqu8", "(%rax),%zmm0", "",
+         {"avx512": True, "avx512bw": True, "avx512dq": False}),
+        ("avx512bw_kmovd", [0xc5, 0xfb, 0x92, 0xc0], "kmovd", "%eax,%k0", "",
+         {"avx512": True, "avx512bw": True, "avx512dq": False}),
+        ("avx512dq_vpmullq", [0x62, 0xf2, 0xfd, 0x48, 0x40, 0xc1], "vpmullq", "%zmm1,%zmm0,%zmm0", "",
+         {"avx512": True, "avx512dq": True, "avx512bw": False, "vnni_evex": False}),
+        ("avx512dq_vxorps", [0x62, 0xf1, 0x7c, 0x48, 0x57, 0xc1], "vxorps", "%zmm1,%zmm0,%zmm0", "",
+         {"avx512": True, "avx512dq": True, "avx512bw": False}),
+        ("avx512dq_kmovb", [0xc5, 0xf9, 0x92, 0xc0], "kmovb", "%eax,%k0", "",
+         {"avx512": True, "avx512dq": True, "avx512bw": False}),
+        ("evex_vnni_ymm", [0x62, 0xF2, 0x75, 0x28, 0x51, 0x01], "vpdpbusds", "(%rcx),%ymm1,%ymm0", "",
+         {"vnni_evex": True, "avx512": True, "avx512bw": False, "avx512dq": False,
+          "vnni_vex": False, "avx": True, "legacy_sse": False}),
+        ("evex_vnni_zmm", [0x62, 0xF2, 0x7D, 0x48, 0x50, 0xC1], "vpdpbusd", "%zmm1,%zmm0,%zmm0", "",
+         {"vnni_evex": True, "avx512": True, "avx512bw": False, "avx512dq": False, "vnni_vex": False}),
         ("vex_vnni", [0xC4, 0xE2, 0x75, 0x51, 0x01], "vpdpbusds", "(%rcx),%ymm1,%ymm0", "{vex}",
          {"vnni_vex": True, "vnni_evex": False, "avx512": False, "avx": True, "legacy_sse": False}),
         ("avx2_fma", [0xC4, 0xE2, 0x7D, 0xB8, 0xC1], "vfmadd231ps", "%ymm1,%ymm0,%ymm0", "",
@@ -245,11 +466,68 @@ def run_self_test() -> int:
                     f"[FAIL] check_isa self-test '{name}': expected {key}={exp_val}, got {got[key]}\n"
                 )
                 return 1
+
+    # Dispatch contract checker fail-closed sanity test
+    broken_dispatch = """
+    bool detect_avx2_fma() noexcept { return max_leaf < 7 && (ecx & (1u << 27)) && (ecx & (1u << 28)) && (ecx & (1u << 12)) && (xcr0 & 0x6u) && (ebx & (1u << 5)); }
+    bool detect_avx512() noexcept { return detect_avx2_fma() && (ebx & (1u << 16)); }
+    """
+    errs = check_dispatch_contract(broken_dispatch, expect_avx512=True, expect_avx512_vnni=False)
+    if len(errs) < 2:
+        sys.stderr.write("[FAIL] check_isa self-test: dispatch contract checker missed missing XCR0 0xE6 / AVX512VL\n")
+        return 1
     return 0
 
 
 def check(args):
     arm = args.arch == "aarch64"
+    dispatch_source_path = args.dispatch_source
+    if not dispatch_source_path and not arm:
+        default_src = Path(__file__).resolve().parent.parent / "src" / "effects_simd.cpp"
+        if default_src.is_file():
+            dispatch_source_path = str(default_src)
+
+    dispatch_text = ""
+    if dispatch_source_path and not arm:
+        dispatch_text = Path(dispatch_source_path).read_text(encoding="utf-8")
+
+    asm = subprocess.check_output([args.objdump, "-d", args.archive], text=True)
+
+    cache_dir = args.cache_dir or os.environ.get("DSEG_PROOF_CACHE", "")
+    khash = None
+    cache_path = None
+    if cache_dir:
+        script_bytes = Path(__file__).read_bytes()
+        extra = [
+            script_bytes,
+            f"arch={args.arch};512={args.expect_avx512};vnni={args.expect_avx512_vnni}".encode(),
+            dispatch_text.encode("utf-8"),
+        ]
+        khash = compute_asm_khash(asm, extra)
+        cache_path = Path(cache_dir) / f"isa_{khash}.json"
+        if cache_path.is_file():
+            try:
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                if cached.get("status") == "PASS" and cached.get("khash") == khash:
+                    print(f"[CACHE HIT] K-hash={khash[:16]} (dseg_isa_check)")
+                    return 0
+            except (OSError, json.JSONDecodeError):
+                pass
+        print(f"[CACHE MISS] K-hash={khash[:16]} (dseg_isa_check)")
+
+    if run_self_test():
+        return 1
+    print("[PASS] Raw-byte decoder self-test")
+
+    if not arm and dispatch_text:
+        dispatch_errors = check_dispatch_contract(
+            dispatch_text, args.expect_avx512, args.expect_avx512_vnni
+        )
+        if dispatch_errors:
+            print("\n".join(dispatch_errors), file=sys.stderr)
+            return 1
+        print("[PASS] Dispatch contract CPUID/XCR0 check")
+
     required = {
         "segmenter.cpp.o": ("Segmenter",),
         "compositor.cpp.o": ("Compositor",),
@@ -266,7 +544,7 @@ def check(args):
             required[avx512] = ("get_avx512_ops",)
         if args.expect_avx512_vnni:
             required[avx512_vnni] = ("get_avx512_vnni_ops",)
-    asm = subprocess.check_output([args.objdump, "-d", args.archive], text=True)
+
     symbols = defaultdict(set)
     counts = defaultdict(lambda: defaultdict(int))
     samples = defaultdict(dict)
@@ -280,7 +558,7 @@ def check(args):
             continue
         if match := SYMBOL_HEADER_RE.match(line):
             symbols[obj].add(match[1])
-            hashes[obj].update(("@"+match[1]+"\n").encode())
+            hashes[obj].update(("@" + match[1] + "\n").encode())
             continue
         match = (AARCH64_INSN_LINE_RE if arm else RAW_INSN_LINE_RE).match(line)
         if not match:
@@ -292,7 +570,7 @@ def check(args):
             raw, prefix, mn, operands = match.groups("")
             flags = classify_x86(bytes.fromhex(raw), mn, operands, prefix)
         counts[obj]["total"] += 1
-        hashes[obj].update((normalize_insn_for_sig(mn, operands)+"\n").encode())
+        hashes[obj].update((normalize_insn_for_sig(mn, operands) + "\n").encode())
         for key, present in flags.items():
             if present:
                 counts[obj][key] += 1
@@ -313,15 +591,18 @@ def check(args):
             forbidden += ["bmi", "aes", "vnni_vex", "sse42"]
             if obj == avx512_vnni:
                 need += ["avx512", "vnni_evex", "vzeroupper"]
-                forbidden.append("legacy_sse")
+                forbidden += ["avx512bw", "avx512dq", "legacy_sse"]
             elif obj == avx512:
                 need += ["avx512", "fma", "vzeroupper"]
-                forbidden += ["vnni_evex", "legacy_sse"]
+                forbidden += ["avx512bw", "avx512dq", "vnni_evex", "legacy_sse"]
             elif obj == avx:
                 need += ["avx2", "fma", "vzeroupper"]
-                forbidden += ["avx512", "vnni_evex", "legacy_sse"]
+                forbidden += ["avx512", "avx512bw", "avx512dq", "vnni_evex", "legacy_sse"]
             else:
-                forbidden += ["sse3", "ssse3", "sse41", "avx", "avx2", "fma", "avx512", "vnni_evex", "vzeroupper"]
+                forbidden += [
+                    "sse3", "ssse3", "sse41", "avx", "avx2", "fma",
+                    "avx512", "avx512bw", "avx512dq", "vnni_evex", "vzeroupper",
+                ]
         for key in need:
             if not c[key]:
                 errors.append(f"{obj} missing {key} instructions")
@@ -334,6 +615,13 @@ def check(args):
         print("\n".join(errors), file=sys.stderr)
         return 1
     print("[PASS] ISA isolation and dispatch symbols verified")
+    if cache_path and khash:
+        write_cache_atomic(cache_path, {
+            "status": "PASS",
+            "tool": "check_isa",
+            "khash": khash,
+            "arch": args.arch,
+        })
     return 0
 
 
@@ -344,12 +632,15 @@ if __name__ == "__main__":
     parser.add_argument("--arch", choices=("x86_64", "aarch64"), default="x86_64")
     parser.add_argument("--expect-avx512", action="store_true")
     parser.add_argument("--expect-avx512-vnni", action="store_true")
+    parser.add_argument("--dispatch-source", default="")
+    parser.add_argument("--cache-dir", default="")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
-    if run_self_test():
-        sys.exit(1)
-    print("[PASS] Raw-byte decoder self-test")
-    if not args.self_test:
-        if not args.archive:
-            parser.error("--archive is required")
-        sys.exit(check(args))
+    if args.self_test:
+        if run_self_test():
+            sys.exit(1)
+        print("[PASS] Raw-byte decoder self-test")
+        sys.exit(0)
+    if not args.archive:
+        parser.error("--archive is required")
+    sys.exit(check(args))

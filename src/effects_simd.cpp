@@ -591,6 +591,174 @@ namespace dseg::detail {
             }
         }
 
+        void guided_filter_coeffs_scalar(const float* mean_i,
+                                         const float* mean_p,
+                                         const float* mean_ip,
+                                         const float* mean_ii,
+                                         float* out_a,
+                                         float* out_b,
+                                         size_t count,
+                                         float eps) {
+            for (size_t i = 0; i < count; ++i) {
+                const float mi = mean_i[i];
+                const float mp = mean_p[i];
+                const float var_i = std::max(mean_ii[i] - mi * mi, 0.0F);
+                const float cov_ip = mean_ip[i] - mi * mp;
+                const float a = cov_ip / (var_i + eps);
+                out_a[i] = a;
+                out_b[i] = mp - a * mi;
+            }
+        }
+
+        void guided_filter_ema_scalar(const float* mean_a,
+                                      const float* mean_b,
+                                      const float* guide,
+                                      float* ema_mask,
+                                      size_t count,
+                                      bool has_ema,
+                                      float delta_low,
+                                      float inv_delta_span,
+                                      float beta_min) {
+            if (!has_ema) {
+                for (size_t i = 0; i < count; ++i)
+                    ema_mask[i] = std::clamp(mean_a[i] * guide[i] + mean_b[i], 0.0F, 1.0F);
+                return;
+            }
+            const float one_minus_beta_min = 1.0F - beta_min;
+            for (size_t i = 0; i < count; ++i) {
+                const float cur = std::clamp(mean_a[i] * guide[i] + mean_b[i], 0.0F, 1.0F);
+                const float prev = ema_mask[i];
+                const float delta = std::abs(cur - prev);
+                const float t = std::clamp((delta - delta_low) * inv_delta_span, 0.0F, 1.0F);
+                const float beta = beta_min + one_minus_beta_min * t * t;
+                ema_mask[i] = std::clamp(prev + beta * (cur - prev), 0.0F, 1.0F);
+            }
+        }
+
+        void premul_blur_row_scalar(const float* src_rgb,
+                                    const float* mask_row0,
+                                    const float* mask_row1,
+                                    float mask_wy,
+                                    int mask_w,
+                                    const int* mask_x0,
+                                    const int* mask_x1,
+                                    const float* mask_wx,
+                                    float* mask_vrow,
+                                    float* dst_premul_rgba,
+                                    int width,
+                                    float suppress) {
+            for (int i = 0; i < mask_w; ++i) mask_vrow[i] = lerp_f(mask_row0[i], mask_row1[i], mask_wy);
+            for (int x = 0; x < width; ++x) {
+                const float m = std::clamp(lerp_f(mask_vrow[mask_x0[x]], mask_vrow[mask_x1[x]], mask_wx[x]), 0.0F, 1.0F);
+                const float bg_raw = std::clamp(1.0F - suppress * m, 0.0F, 1.0F);
+                const float bw = bg_raw * bg_raw;
+                const size_t rgb_idx = static_cast<size_t>(x) * kRgbChannels;
+                const size_t pm_idx = static_cast<size_t>(x) * kRgbaChannels;
+                dst_premul_rgba[pm_idx + 0] = src_rgb[rgb_idx + 0] * bw;
+                dst_premul_rgba[pm_idx + 1] = src_rgb[rgb_idx + 1] * bw;
+                dst_premul_rgba[pm_idx + 2] = src_rgb[rgb_idx + 2] * bw;
+                dst_premul_rgba[pm_idx + 3] = bw;
+            }
+        }
+
+        void normalize_blur_rgb_scalar(const float* premul_rgba,
+                                       float* blurred_rgb,
+                                       size_t pixels,
+                                       float weight_min,
+                                       float inv_blend) {
+            for (size_t i = 0; i < pixels; ++i) {
+                const size_t pm_idx = i * kRgbaChannels;
+                const size_t rgb_idx = i * kRgbChannels;
+                const float wb = premul_rgba[pm_idx + 3];
+                if (wb > weight_min) {
+                    const float inv_w = 1.0F / wb;
+                    const float t = std::clamp(wb * inv_blend, 0.0F, 1.0F);
+                    const float fb0 = blurred_rgb[rgb_idx + 0];
+                    const float fb1 = blurred_rgb[rgb_idx + 1];
+                    const float fb2 = blurred_rgb[rgb_idx + 2];
+                    blurred_rgb[rgb_idx + 0] = fb0 + t * (premul_rgba[pm_idx + 0] * inv_w - fb0);
+                    blurred_rgb[rgb_idx + 1] = fb1 + t * (premul_rgba[pm_idx + 1] * inv_w - fb1);
+                    blurred_rgb[rgb_idx + 2] = fb2 + t * (premul_rgba[pm_idx + 2] * inv_w - fb2);
+                }
+            }
+        }
+
+        void upsample_mask_row_q15_scalar(const float* mask_row,
+                                          int /*mask_w*/,
+                                          const int* x0,
+                                          const int* x1,
+                                          const float* wx,
+                                          int width,
+                                          int16_t* dst_q15) {
+            for (int x = 0; x < width; ++x) {
+                const float m = std::clamp(lerp_f(mask_row[x0[x]], mask_row[x1[x]], wx[x]), 0.0F, 1.0F);
+                dst_q15[x] = static_cast<int16_t>(static_cast<int>(m * 32767.0F + 0.5F));
+            }
+        }
+
+        void upsample_rgb_row_u8_scalar(const float* rgb_row,
+                                        int /*bg_w*/,
+                                        const int* x0,
+                                        const int* x1,
+                                        const float* wx,
+                                        int width,
+                                        uint8_t* dst_rgba) {
+            for (int x = 0; x < width; ++x) {
+                const size_t i0 = static_cast<size_t>(x0[x]) * kRgbChannels;
+                const size_t i1 = static_cast<size_t>(x1[x]) * kRgbChannels;
+                const float w = wx[x];
+                const size_t px = static_cast<size_t>(x) * 4;
+                dst_rgba[px + 0] = float_to_u8(lerp_f(rgb_row[i0 + 0], rgb_row[i1 + 0], w));
+                dst_rgba[px + 1] = float_to_u8(lerp_f(rgb_row[i0 + 1], rgb_row[i1 + 1], w));
+                dst_rgba[px + 2] = float_to_u8(lerp_f(rgb_row[i0 + 2], rgb_row[i1 + 2], w));
+                dst_rgba[px + 3] = 255;
+            }
+        }
+
+        void composite_cached_blur_row_scalar(const uint8_t* fg_row,
+                                              uint8_t* out_row,
+                                              int width,
+                                              const int16_t* mask_row0,
+                                              const int16_t* mask_row1,
+                                              float mask_wy,
+                                              const uint8_t* bg_row0,
+                                              const uint8_t* bg_row1,
+                                              float bg_wy) {
+            const float inv32767 = 1.0F / 32767.0F;
+            for (int x = 0; x < width; ++x) {
+                const float m0 = static_cast<float>(mask_row0[x]) * inv32767;
+                const float m1 = static_cast<float>(mask_row1[x]) * inv32767;
+                const float alpha = std::clamp(lerp_f(m0, m1, mask_wy), 0.0F, 1.0F);
+                const size_t px = static_cast<size_t>(x) * 4;
+                for (size_t c = 0; c < 3; ++c) {
+                    const float bg = lerp_f(static_cast<float>(bg_row0[px + c]), static_cast<float>(bg_row1[px + c]), bg_wy);
+                    out_row[px + c] = float_to_u8(bg + alpha * (static_cast<float>(fg_row[px + c]) - bg));
+                }
+                out_row[px + 3] = 255;
+            }
+        }
+
+        void composite_cached_replace_row_scalar(const uint8_t* fg_row,
+                                                 const uint8_t* bg_row,
+                                                 uint8_t* out_row,
+                                                 int width,
+                                                 const int16_t* mask_row0,
+                                                 const int16_t* mask_row1,
+                                                 float mask_wy) {
+            const float inv32767 = 1.0F / 32767.0F;
+            for (int x = 0; x < width; ++x) {
+                const float m0 = static_cast<float>(mask_row0[x]) * inv32767;
+                const float m1 = static_cast<float>(mask_row1[x]) * inv32767;
+                const float alpha = std::clamp(lerp_f(m0, m1, mask_wy), 0.0F, 1.0F);
+                const size_t px = static_cast<size_t>(x) * 4;
+                for (size_t c = 0; c < 3; ++c) {
+                    const float bg = static_cast<float>(bg_row[px + c]);
+                    out_row[px + c] = float_to_u8(bg + alpha * (static_cast<float>(fg_row[px + c]) - bg));
+                }
+                out_row[px + 3] = 255;
+            }
+        }
+
         const EffectsOps kScalarOps{
             &all_finite_scalar,
             &horizontal_blur_rgb_scalar,
@@ -611,6 +779,14 @@ namespace dseg::detail {
             &add_nchw_scalar,
             &mul_channel_nchw_scalar,
             &global_avg_pool_nchw_scalar,
+            &guided_filter_coeffs_scalar,
+            &guided_filter_ema_scalar,
+            &premul_blur_row_scalar,
+            &normalize_blur_rgb_scalar,
+            &upsample_mask_row_q15_scalar,
+            &upsample_rgb_row_u8_scalar,
+            &composite_cached_blur_row_scalar,
+            &composite_cached_replace_row_scalar,
         };
 
         // =========================================================================
@@ -1193,6 +1369,14 @@ namespace dseg::detail {
             &add_nchw_scalar,
             &mul_channel_nchw_scalar,
             &global_avg_pool_nchw_scalar,
+            &guided_filter_coeffs_scalar,
+            &guided_filter_ema_scalar,
+            &premul_blur_row_scalar,
+            &normalize_blur_rgb_scalar,
+            &upsample_mask_row_q15_scalar,
+            &upsample_rgb_row_u8_scalar,
+            &composite_cached_blur_row_scalar,
+            &composite_cached_replace_row_scalar,
         };
 
 #elif defined(__aarch64__) || defined(_M_ARM64)
@@ -1741,6 +1925,14 @@ namespace dseg::detail {
             &add_nchw_scalar,
             &mul_channel_nchw_scalar,
             &global_avg_pool_nchw_scalar,
+            &guided_filter_coeffs_scalar,
+            &guided_filter_ema_scalar,
+            &premul_blur_row_scalar,
+            &normalize_blur_rgb_scalar,
+            &upsample_mask_row_q15_scalar,
+            &upsample_rgb_row_u8_scalar,
+            &composite_cached_blur_row_scalar,
+            &composite_cached_replace_row_scalar,
         };
 
 #elif defined(__wasm_simd128__)
@@ -2007,6 +2199,14 @@ namespace dseg::detail {
             &add_nchw_scalar,
             &mul_channel_nchw_scalar,
             &global_avg_pool_nchw_scalar,
+            &guided_filter_coeffs_scalar,
+            &guided_filter_ema_scalar,
+            &premul_blur_row_scalar,
+            &normalize_blur_rgb_scalar,
+            &upsample_mask_row_q15_scalar,
+            &upsample_rgb_row_u8_scalar,
+            &composite_cached_blur_row_scalar,
+            &composite_cached_replace_row_scalar,
         };
 
 #else

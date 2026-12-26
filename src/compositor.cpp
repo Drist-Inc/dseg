@@ -140,6 +140,10 @@ namespace dseg {
         std::vector<float> bg_r;
         std::vector<float> bg_g;
         std::vector<float> bg_b;
+        std::vector<int16_t> mask_up0;
+        std::vector<int16_t> mask_up1;
+        std::vector<uint8_t> bg_up0;
+        std::vector<uint8_t> bg_up1;
 
         AxisSoA guide_x;
         AxisSoA guide_y;
@@ -227,15 +231,14 @@ namespace dseg {
                            kMaskH,
                            kGuidedRadius);
 
-        for (size_t i = 0; i < kMaskPixels; ++i) {
-            const float mi = gf_mean_i[i];
-            const float mp = gf_mean_p[i];
-            const float var_i = std::max(gf_mean_ii[i] - mi * mi, 0.0F);
-            const float cov_ip = gf_mean_ip[i] - mi * mp;
-            const float a = cov_ip / (var_i + kGuidedEps);
-            gf_a[i] = a;
-            gf_b[i] = mp - a * mi;
-        }
+        ops.guided_filter_coeffs(gf_mean_i.data(),
+                                 gf_mean_p.data(),
+                                 gf_mean_ip.data(),
+                                 gf_mean_ii.data(),
+                                 gf_a.data(),
+                                 gf_b.data(),
+                                 kMaskPixels,
+                                 kGuidedEps);
 
         ops.box_filter_1ch(gf_a.data(),
                            gf_scratch.data(),
@@ -259,22 +262,17 @@ namespace dseg {
             ema_was_replace = is_replace;
         }
 
-        if (!has_ema) {
-            for (size_t i = 0; i < kMaskPixels; ++i)
-                ema_mask[i] = std::clamp(gf_mean_a[i] * guide_luma[i] + gf_mean_b[i], 0.0F, 1.0F);
-            has_ema = true;
-            return;
-        }
-
         constexpr float kInvSpan = 1.0F / kEmaDeltaSpan;
-        for (size_t i = 0; i < kMaskPixels; ++i) {
-            const float cur = std::clamp(gf_mean_a[i] * guide_luma[i] + gf_mean_b[i], 0.0F, 1.0F);
-            const float prev = ema_mask[i];
-            const float delta = std::abs(cur - prev);
-            const float t = std::clamp((delta - kEmaDeltaLow) * kInvSpan, 0.0F, 1.0F);
-            const float beta = kEmaBetaMin + (1.0F - kEmaBetaMin) * t * t;
-            ema_mask[i] = std::clamp(prev + beta * (cur - prev), 0.0F, 1.0F);
-        }
+        ops.guided_filter_ema(gf_mean_a.data(),
+                              gf_mean_b.data(),
+                              guide_luma.data(),
+                              ema_mask.data(),
+                              kMaskPixels,
+                              has_ema,
+                              kEmaDeltaLow,
+                              kInvSpan,
+                              kEmaBetaMin);
+        has_ema = true;
     }
 
     void Compositor::Impl::run_normalized_blur(const float* src_rgb,
@@ -301,22 +299,18 @@ namespace dseg {
             const float* mr1 = refined_mask + static_cast<size_t>(blur_mask_y.second[static_cast<size_t>(y)]) * kMaskW;
             const float mwy = blur_mask_y.weight[static_cast<size_t>(y)];
             const size_t row_px = static_cast<size_t>(y) * static_cast<size_t>(w);
-            for (int x = 0; x < w; ++x) {
-                const int mx0 = blur_mask_x.first[static_cast<size_t>(x)];
-                const int mx1 = blur_mask_x.second[static_cast<size_t>(x)];
-                const float mwx = blur_mask_x.weight[static_cast<size_t>(x)];
-                const float top = mr0[mx0] + (mr0[mx1] - mr0[mx0]) * mwx;
-                const float bot = mr1[mx0] + (mr1[mx1] - mr1[mx0]) * mwx;
-                const float m = std::clamp(top + (bot - top) * mwy, 0.0F, 1.0F);
-                const float bg_raw = std::clamp(1.0F - kBgMaskSuppress * m, 0.0F, 1.0F);
-                const float bw = bg_raw * bg_raw;
-                const size_t rgb_idx = (row_px + static_cast<size_t>(x)) * kRgbChannels;
-                const size_t pm_idx = (row_px + static_cast<size_t>(x)) * kRgbaChannels;
-                premul_a[pm_idx + 0] = src_rgb[rgb_idx + 0] * bw;
-                premul_a[pm_idx + 1] = src_rgb[rgb_idx + 1] * bw;
-                premul_a[pm_idx + 2] = src_rgb[rgb_idx + 2] * bw;
-                premul_a[pm_idx + 3] = bw;
-            }
+            ops.premul_blur_row(src_rgb + row_px * kRgbChannels,
+                                mr0,
+                                mr1,
+                                mwy,
+                                kMaskW,
+                                blur_mask_x.first.data(),
+                                blur_mask_x.second.data(),
+                                blur_mask_x.weight.data(),
+                                mask_vrow.data(),
+                                premul_a.data() + row_px * kRgbaChannels,
+                                w,
+                                kBgMaskSuppress);
         }
 
         const int radius = std::clamp(std::min(w, h) / 24, 2, 10);
@@ -328,21 +322,7 @@ namespace dseg {
         }
 
         constexpr float kInvBlend = 1.0F / kBgFallbackBlend;
-        for (size_t i = 0; i < pixels; ++i) {
-            const size_t pm_idx = i * kRgbaChannels;
-            const size_t rgb_idx = i * kRgbChannels;
-            const float wb = premul_a[pm_idx + 3];
-            const float fb0 = blurred[rgb_idx + 0];
-            const float fb1 = blurred[rgb_idx + 1];
-            const float fb2 = blurred[rgb_idx + 2];
-            if (wb > kBgWeightMin) {
-                const float inv_w = 1.0F / wb;
-                const float t = std::clamp(wb * kInvBlend, 0.0F, 1.0F);
-                blurred[rgb_idx + 0] = fb0 + t * (premul_a[pm_idx + 0] * inv_w - fb0);
-                blurred[rgb_idx + 1] = fb1 + t * (premul_a[pm_idx + 1] * inv_w - fb1);
-                blurred[rgb_idx + 2] = fb2 + t * (premul_a[pm_idx + 2] * inv_w - fb2);
-            }
-        }
+        ops.normalize_blur_rgb(premul_a.data(), blurred.data(), pixels, kBgWeightMin, kInvBlend);
     }
 
     void Compositor::Impl::prepare_blur(RgbaView foreground, const float* refined_mask, const detail::EffectsOps& ops) {
@@ -415,6 +395,10 @@ namespace dseg {
             bg_r.resize(static_cast<size_t>(background_width));
             bg_g.resize(static_cast<size_t>(background_width));
             bg_b.resize(static_cast<size_t>(background_width));
+            mask_up0.resize(static_cast<size_t>(foreground.width));
+            mask_up1.resize(static_cast<size_t>(foreground.width));
+            bg_up0.resize(static_cast<size_t>(foreground.width) * kRgbaChannels);
+            bg_up1.resize(static_cast<size_t>(foreground.width) * kRgbaChannels);
             for (int x = 0; x < foreground.width; ++x) {
                 const auto mc = coordinate((x + 0.5) * kMaskW / foreground.width - 0.5, kMaskW);
                 mask_columns.first[static_cast<size_t>(x)] = mc.first;
@@ -431,6 +415,101 @@ namespace dseg {
             cached_bg_h = background_height;
         }
 
+        const bool is_identity_replace =
+            background.has_value() && background->width == foreground.width && background->height == foreground.height;
+
+        if (!background || is_identity_replace) {
+            int cached_my0 = -1, cached_my1 = -1;
+            int cached_by0 = -1, cached_by1 = -1;
+            auto get_mask_pair = [&](int r0, int r1) -> std::pair<const int16_t*, const int16_t*> {
+                if (r0 == cached_my1 && r0 != cached_my0) {
+                    std::swap(mask_up0, mask_up1);
+                    std::swap(cached_my0, cached_my1);
+                }
+                if (cached_my0 != r0) {
+                    ops.upsample_mask_row_q15(ema_mask.data() + static_cast<size_t>(r0) * kMaskW,
+                                              kMaskW,
+                                              mask_columns.first.data(),
+                                              mask_columns.second.data(),
+                                              mask_columns.weight.data(),
+                                              foreground.width,
+                                              mask_up0.data());
+                    cached_my0 = r0;
+                }
+                if (r1 == r0)
+                    return {mask_up0.data(), mask_up0.data()};
+                if (cached_my1 != r1) {
+                    ops.upsample_mask_row_q15(ema_mask.data() + static_cast<size_t>(r1) * kMaskW,
+                                              kMaskW,
+                                              mask_columns.first.data(),
+                                              mask_columns.second.data(),
+                                              mask_columns.weight.data(),
+                                              foreground.width,
+                                              mask_up1.data());
+                    cached_my1 = r1;
+                }
+                return {mask_up0.data(), mask_up1.data()};
+            };
+
+            if (is_identity_replace) {
+                for (int y = 0; y < foreground.height; ++y) {
+                    const auto mask_y = coordinate((y + 0.5) * kMaskH / foreground.height - 0.5, kMaskH);
+                    const auto [m0, m1] = get_mask_pair(mask_y.first, mask_y.second);
+                    const auto* source_row = foreground.pixels.data() + static_cast<size_t>(y) * foreground.stride;
+                    const auto* bg_row = background->pixels.data() + static_cast<size_t>(y) * background->stride;
+                    auto* target_row =
+                        output.data() + static_cast<size_t>(y) * static_cast<size_t>(foreground.width) * 4;
+                    ops.composite_cached_replace_row(
+                        source_row, bg_row, target_row, foreground.width, m0, m1, mask_y.weight);
+                }
+            } else {
+                const size_t blur_row_floats = static_cast<size_t>(blur_width) * kRgbChannels;
+                auto get_bg_pair = [&](int r0, int r1) -> std::pair<const uint8_t*, const uint8_t*> {
+                    if (r0 == cached_by1 && r0 != cached_by0) {
+                        std::swap(bg_up0, bg_up1);
+                        std::swap(cached_by0, cached_by1);
+                    }
+                    if (cached_by0 != r0) {
+                        ops.upsample_rgb_row_u8(blurred.data() + static_cast<size_t>(r0) * blur_row_floats,
+                                                blur_width,
+                                                background_columns.first.data(),
+                                                background_columns.second.data(),
+                                                background_columns.weight.data(),
+                                                foreground.width,
+                                                bg_up0.data());
+                        cached_by0 = r0;
+                    }
+                    if (r1 == r0)
+                        return {bg_up0.data(), bg_up0.data()};
+                    if (cached_by1 != r1) {
+                        ops.upsample_rgb_row_u8(blurred.data() + static_cast<size_t>(r1) * blur_row_floats,
+                                                blur_width,
+                                                background_columns.first.data(),
+                                                background_columns.second.data(),
+                                                background_columns.weight.data(),
+                                                foreground.width,
+                                                bg_up1.data());
+                        cached_by1 = r1;
+                    }
+                    return {bg_up0.data(), bg_up1.data()};
+                };
+
+                for (int y = 0; y < foreground.height; ++y) {
+                    const auto mask_y = coordinate((y + 0.5) * kMaskH / foreground.height - 0.5, kMaskH);
+                    const auto background_y =
+                        coordinate(crop_y + (y + 0.5) / background_scale - 0.5, background_height);
+                    const auto [m0, m1] = get_mask_pair(mask_y.first, mask_y.second);
+                    const auto [b0, b1] = get_bg_pair(background_y.first, background_y.second);
+                    const auto* source_row = foreground.pixels.data() + static_cast<size_t>(y) * foreground.stride;
+                    auto* target_row =
+                        output.data() + static_cast<size_t>(y) * static_cast<size_t>(foreground.width) * 4;
+                    ops.composite_cached_blur_row(
+                        source_row, target_row, foreground.width, m0, m1, mask_y.weight, b0, b1, background_y.weight);
+                }
+            }
+            return std::span<const uint8_t>(output);
+        }
+
         for (int y = 0; y < foreground.height; ++y) {
             const auto mask_y = coordinate((y + 0.5) * kMaskH / foreground.height - 0.5, kMaskH);
             const auto background_y = coordinate(crop_y + (y + 0.5) / background_scale - 0.5, background_height);
@@ -439,59 +518,31 @@ namespace dseg {
             const float* mask_row0 = ema_mask.data() + static_cast<size_t>(mask_y.first) * kMaskW;
             const float* mask_row1 = ema_mask.data() + static_cast<size_t>(mask_y.second) * kMaskW;
 
-            if (background) {
-                const auto* bg_row0 =
-                    background->pixels.data() + static_cast<size_t>(background_y.first) * background->stride;
-                const auto* bg_row1 =
-                    background->pixels.data() + static_cast<size_t>(background_y.second) * background->stride;
-                ops.composite_row_from_rgba(source_row,
-                                            target_row,
-                                            foreground.width,
-                                            mask_row0,
-                                            mask_row1,
-                                            mask_y.weight,
-                                            kMaskW,
-                                            mask_columns.first.data(),
-                                            mask_columns.second.data(),
-                                            mask_columns.weight.data(),
-                                            mask_vrow.data(),
-                                            bg_row0,
-                                            bg_row1,
-                                            background_y.weight,
-                                            background_width,
-                                            background_columns.first.data(),
-                                            background_columns.second.data(),
-                                            background_columns.weight.data(),
-                                            bg_r.data(),
-                                            bg_g.data(),
-                                            bg_b.data());
-            } else {
-                const float* bg_row0 = blurred.data() + static_cast<size_t>(background_y.first) *
-                                                            static_cast<size_t>(blur_width) * kRgbChannels;
-                const float* bg_row1 = blurred.data() + static_cast<size_t>(background_y.second) *
-                                                            static_cast<size_t>(blur_width) * kRgbChannels;
-                ops.composite_row_from_rgb(source_row,
-                                           target_row,
-                                           foreground.width,
-                                           mask_row0,
-                                           mask_row1,
-                                           mask_y.weight,
-                                           kMaskW,
-                                           mask_columns.first.data(),
-                                           mask_columns.second.data(),
-                                           mask_columns.weight.data(),
-                                           mask_vrow.data(),
-                                           bg_row0,
-                                           bg_row1,
-                                           background_y.weight,
-                                           blur_width,
-                                           background_columns.first.data(),
-                                           background_columns.second.data(),
-                                           background_columns.weight.data(),
-                                           bg_r.data(),
-                                           bg_g.data(),
-                                           bg_b.data());
-            }
+            const auto* bg_row0 =
+                background->pixels.data() + static_cast<size_t>(background_y.first) * background->stride;
+            const auto* bg_row1 =
+                background->pixels.data() + static_cast<size_t>(background_y.second) * background->stride;
+            ops.composite_row_from_rgba(source_row,
+                                        target_row,
+                                        foreground.width,
+                                        mask_row0,
+                                        mask_row1,
+                                        mask_y.weight,
+                                        kMaskW,
+                                        mask_columns.first.data(),
+                                        mask_columns.second.data(),
+                                        mask_columns.weight.data(),
+                                        mask_vrow.data(),
+                                        bg_row0,
+                                        bg_row1,
+                                        background_y.weight,
+                                        background_width,
+                                        background_columns.first.data(),
+                                        background_columns.second.data(),
+                                        background_columns.weight.data(),
+                                        bg_r.data(),
+                                        bg_g.data(),
+                                        bg_b.data());
         }
         return std::span<const uint8_t>(output);
     }

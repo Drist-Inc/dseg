@@ -231,7 +231,7 @@ namespace {
             CHECK(Compositor::pack_guided_coeffs_rg16f(*coeffs, rg16f));
             CHECK(!Compositor::pack_guided_coeffs_rg16f(*coeffs, std::span(rg16f).first(10)));
 
-            // Verify binary16 edge cases: 0, -0, 1.0, -2.5, subnormal, overflow clamp, NaN/Inf -> 0.
+            // Verify binary16 edge cases: 0, -0, 1.0, -2.5, subnormal rounding boundaries, overflow clamp, NaN/Inf -> 0.
             Vec<float> edge_a(pixels, 0.0F), edge_b(pixels, 1.0F);
             edge_a[0] = 0.0F;
             edge_b[0] = -0.0F;
@@ -241,12 +241,32 @@ namespace {
             edge_b[2] = -1e6F;
             edge_a[3] = std::numeric_limits<float>::quiet_NaN();
             edge_b[3] = std::numeric_limits<float>::infinity();
-            CHECK(Compositor::pack_guided_coeffs_rg16f({edge_a, edge_b, Segmenter::kMaskWidth, Segmenter::kMaskHeight},
-                                                       rg16f));
+            edge_a[4] = 3.0F * std::ldexp(1.0F, -26);  // > half of min subnormal -> rounds up to 0x0001
+            edge_b[4] = -3.0F * std::ldexp(1.0F, -26); // -> rounds up in magnitude to 0x8001
+            edge_a[5] = std::ldexp(1.0F, -25);         // exact tie to even 0 -> 0x0000
+            edge_b[5] = std::ldexp(1.0F, -24);         // smallest positive subnormal -> 0x0001
+            edge_a[6] = std::ldexp(1.0F, -14);         // smallest positive normal -> 0x0400
+            edge_b[6] = -std::ldexp(1.0F, -14);        // smallest negative normal -> 0x8400
+            const GuidedCoeffsView edge_view{edge_a, edge_b, Segmenter::kMaskWidth, Segmenter::kMaskHeight};
+            CHECK(Compositor::pack_guided_coeffs_rg16f(edge_view, rg16f));
             CHECK(rg16f[0] == 0x0000u && rg16f[1] == 0x8000u);
             CHECK(rg16f[2] == 0x3C00u && rg16f[3] == 0xC100u);
             CHECK(rg16f[4] == 0x7BFFu && rg16f[5] == 0xFBFFu);
             CHECK(rg16f[6] == 0x0000u && rg16f[7] == 0x0000u);
+            CHECK(rg16f[8] == 0x0001u && rg16f[9] == 0x8001u);
+            CHECK(rg16f[10] == 0x0000u && rg16f[11] == 0x0001u);
+            CHECK(rg16f[12] == 0x0400u && rg16f[13] == 0x8400u);
+
+            // Verify split R16F planes (73,728 bytes each = 147,456 bytes total) match RG16F bit-for-bit.
+            Vec<uint16_t> plane_a(Compositor::kGuidedCoeffPlaneElements);
+            Vec<uint16_t> plane_b(Compositor::kGuidedCoeffPlaneElements);
+            CHECK(Compositor::pack_guided_coeffs_r16f_planes(edge_view, plane_a, plane_b));
+            CHECK(!Compositor::pack_guided_coeffs_r16f_planes(edge_view, std::span(plane_a).first(10), plane_b));
+            CHECK(!Compositor::pack_guided_coeffs_r16f_planes(edge_view, plane_a, std::span(plane_b).first(10)));
+            for (size_t i = 0; i < pixels; ++i) {
+                CHECK(plane_a[i] == rg16f[i * 2 + 0]);
+                CHECK(plane_b[i] == rg16f[i * 2 + 1]);
+            }
 
             auto gpu_bg = c_gpu.blur_background_for_gpu(fg_view, m);
             CHECK(gpu_bg && gpu_bg->width > 0 && gpu_bg->width <= 320 && gpu_bg->height > 0 && gpu_bg->height <= 320);

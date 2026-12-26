@@ -40,6 +40,8 @@ namespace dseg {
 
     class Compositor {
     public:
+        static constexpr size_t kGuidedCoeffPlaneElements = Segmenter::kMaskPixels;
+        static constexpr size_t kGuidedCoeffPlaneBytes = kGuidedCoeffPlaneElements * sizeof(uint16_t);
         static constexpr size_t kGuidedCoeffsRg16fElements = Segmenter::kMaskPixels * 2;
         static constexpr size_t kGuidedCoeffsRg16fBytes = kGuidedCoeffsRg16fElements * sizeof(uint16_t);
 
@@ -64,6 +66,13 @@ namespace dseg {
         // texels (4 bytes/texel, 147,456 bytes total) for GPU shader upload.
         [[nodiscard]] static std::expected<void, std::string>
         pack_guided_coeffs_rg16f(GuidedCoeffsView coeffs, std::span<uint16_t> dst_rg16f) noexcept;
+
+        // Packs 256x144 guided filter (a, b) coefficients into two separate IEEE-754 binary16 R16F
+        // planes (73,728 bytes each, 147,456 bytes total) for QRhiTexture::R16F upload.
+        [[nodiscard]] static std::expected<void, std::string>
+        pack_guided_coeffs_r16f_planes(GuidedCoeffsView coeffs,
+                                       std::span<uint16_t> dst_a_r16f,
+                                       std::span<uint16_t> dst_b_r16f) noexcept;
 
         // Produces a normalized-convolution background-only blurred RGBA image (same dimensions as small_rgba)
         // for browser offscreen compositing without foreground color halo bleed.

@@ -108,14 +108,13 @@ namespace dseg {
             const int exp = static_cast<int>((bits >> 23) & 0xFFu) - 127;
             uint32_t mant = bits & 0x007FFFFFu;
 
-            if (exp < -24)
+            if (exp < -25)
                 return static_cast<uint16_t>(sign);
             if (exp < -14) {
                 // Subnormal binary16.
                 const uint32_t shift = static_cast<uint32_t>(-14 - exp);
                 const uint32_t full = mant | 0x00800000u;
                 const uint32_t round_bit = 1u << (shift + 12u);
-                const uint32_t sticky_mask = round_bit - 1u;
                 uint32_t sub = full >> (shift + 13u);
                 const uint32_t rem = full & ((round_bit << 1u) - 1u);
                 if (rem > round_bit || (rem == round_bit && (sub & 1u) != 0u))
@@ -772,6 +771,22 @@ namespace dseg {
         for (size_t i = 0; i < kMaskPixels; ++i) {
             dst_rg16f[i * 2 + 0] = float_to_f16(coeffs.a[i]);
             dst_rg16f[i * 2 + 1] = float_to_f16(coeffs.b[i]);
+        }
+        return {};
+    }
+
+    std::expected<void, std::string> Compositor::pack_guided_coeffs_r16f_planes(GuidedCoeffsView coeffs,
+                                                                                std::span<uint16_t> dst_a_r16f,
+                                                                                std::span<uint16_t> dst_b_r16f) noexcept {
+        if (coeffs.width != kMaskW || coeffs.height != kMaskH || coeffs.a.size() != kMaskPixels ||
+            coeffs.b.size() != kMaskPixels) {
+            return std::unexpected("Guided filter coefficients must be 256x144");
+        }
+        if (dst_a_r16f.size() < kGuidedCoeffPlaneElements || dst_b_r16f.size() < kGuidedCoeffPlaneElements)
+            return std::unexpected("R16F destination planes are too small for 256x144 guided coefficients");
+        for (size_t i = 0; i < kMaskPixels; ++i) {
+            dst_a_r16f[i] = float_to_f16(coeffs.a[i]);
+            dst_b_r16f[i] = float_to_f16(coeffs.b[i]);
         }
         return {};
     }

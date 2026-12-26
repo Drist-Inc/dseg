@@ -186,6 +186,9 @@ namespace {
             CHECK(coeffs);
             Guard<uint16_t> rg16f(Compositor::kGuidedCoeffsRg16fElements);
             CHECK(Compositor::pack_guided_coeffs_rg16f(*coeffs, rg16f));
+            Guard<uint16_t> r16f_a(Compositor::kGuidedCoeffPlaneElements);
+            Guard<uint16_t> r16f_b(Compositor::kGuidedCoeffPlaneElements);
+            CHECK(Compositor::pack_guided_coeffs_r16f_planes(*coeffs, r16f_a, r16f_b));
             auto gpu_bg = comp.blur_background_for_gpu(frame, mask);
             CHECK(gpu_bg);
             check_image(gpu_bg->pixels, gpu_bg->width * gpu_bg->height);

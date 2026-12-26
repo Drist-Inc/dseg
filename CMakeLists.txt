@@ -54,6 +54,7 @@ elseif(_arch MATCHES "^(x86_64|amd64)$" AND NOT CMAKE_OSX_ARCHITECTURES MATCHES 
        AND NOT ANDROID_ABI MATCHES "^arm")
     set(_arch x86_64)
     set(_dseg_have_avx512 FALSE)
+    set(_dseg_have_avx512_vnni FALSE)
     target_sources(dseg PRIVATE src/effects_simd_avx2.cpp)
     target_compile_definitions(dseg PRIVATE DSEG_X86_RTCD=1)
     if(MSVC)
@@ -61,7 +62,7 @@ elseif(_arch MATCHES "^(x86_64|amd64)$" AND NOT CMAKE_OSX_ARCHITECTURES MATCHES 
     else()
         set(_exclude_common -mno-avxvnni -mno-bmi -mno-bmi2 -mno-popcnt -mno-lzcnt
                             -mno-aes -mno-pclmul -mno-f16c -fno-lto)
-        set(_exclude -mno-avx512f ${_exclude_common})
+        set(_exclude -mno-avx512f -mno-avx512vnni ${_exclude_common})
         set_source_files_properties(${_baseline} PROPERTIES COMPILE_OPTIONS
             "-march=x86-64;-mno-sse3;-mno-ssse3;-mno-sse4.1;-mno-sse4.2;-mno-avx;-mno-avx2;-mno-fma;${_exclude}")
         set_source_files_properties(src/effects_simd_avx2.cpp PROPERTIES COMPILE_OPTIONS
@@ -82,8 +83,27 @@ elseif(_arch MATCHES "^(x86_64|amd64)$" AND NOT CMAKE_OSX_ARCHITECTURES MATCHES 
             target_sources(dseg PRIVATE src/effects_simd_avx512.cpp)
             target_compile_definitions(dseg PRIVATE DSEG_HAVE_AVX512=1)
             set_source_files_properties(src/effects_simd_avx512.cpp PROPERTIES COMPILE_OPTIONS
-                "-march=x86-64;-mavx2;-mfma;-mavx512f;-mavx512vl;-mno-avx512bw;-mno-avx512dq;-mvzeroupper;-mno-avxvnni;-mno-bmi;-mno-bmi2;-mno-popcnt;-mno-lzcnt;-mno-aes;-mno-pclmul;-fno-lto")
+                "-march=x86-64;-mavx2;-mfma;-mavx512f;-mavx512vl;-mno-avx512bw;-mno-avx512dq;-mno-avx512vnni;-mvzeroupper;-mno-avxvnni;-mno-bmi;-mno-bmi2;-mno-popcnt;-mno-lzcnt;-mno-aes;-mno-pclmul;-fno-lto")
             set(_dseg_have_avx512 TRUE)
+
+            cmake_push_check_state(RESET)
+            set(CMAKE_REQUIRED_FLAGS "-march=x86-64 -mavx2 -mfma -mavx512f -mavx512vl -mavx512vnni -mno-avx512bw -mno-avx512dq -mno-avxvnni -mno-bmi -mno-bmi2 -mno-popcnt")
+            check_cxx_source_compiles("
+                #include <immintrin.h>
+                #if !defined(__AVX2__) || !defined(__FMA__) || !defined(__AVX512F__) || !defined(__AVX512VL__) || !defined(__AVX512VNNI__)
+                #error missing AVX-512-VNNI
+                #endif
+                __m512i f(__m512i a, __m512i b, __m512i c) { return _mm512_dpbusd_epi32(a, b, c); }
+                int main() { return 0; }
+            " DSEG_CXX_HAS_AVX512_VNNI)
+            cmake_pop_check_state()
+            if(DSEG_CXX_HAS_AVX512_VNNI)
+                target_sources(dseg PRIVATE src/effects_simd_avx512_vnni.cpp)
+                target_compile_definitions(dseg PRIVATE DSEG_HAVE_AVX512_VNNI=1)
+                set_source_files_properties(src/effects_simd_avx512_vnni.cpp PROPERTIES COMPILE_OPTIONS
+                    "-march=x86-64;-mavx2;-mfma;-mavx512f;-mavx512vl;-mavx512vnni;-mno-avx512bw;-mno-avx512dq;-mvzeroupper;-mno-avxvnni;-mno-bmi;-mno-bmi2;-mno-popcnt;-mno-lzcnt;-mno-aes;-mno-pclmul;-fno-lto")
+                set(_dseg_have_avx512_vnni TRUE)
+            endif()
         endif()
     endif()
 elseif(_arch STREQUAL "arm64")
@@ -146,6 +166,9 @@ if(DSEG_BUILD_TESTS)
                 --objdump "${DSEG_OBJDUMP}" --archive $<TARGET_FILE:dseg>)
             if(_dseg_have_avx512)
                 list(APPEND _isa_cmd --expect-avx512)
+            endif()
+            if(_dseg_have_avx512_vnni)
+                list(APPEND _isa_cmd --expect-avx512-vnni)
             endif()
             add_test(NAME dseg_isa_check COMMAND ${_isa_cmd})
         else()

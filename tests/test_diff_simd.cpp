@@ -60,11 +60,11 @@ namespace {
                 }
             }
         }
-        std::puts("18 kernels passed across 18 widths, zero, subnormal, noise and high-amplitude inputs");
+        std::puts("19 kernels passed across 18 widths, zero, subnormal, noise and high-amplitude inputs");
     }
 
-    Results inference(std::span<const std::byte> bytes, int frames) {
-        auto seg = Segmenter::create(bytes);
+    Results inference(std::span<const std::byte> bytes, int frames, Segmenter::Options opts = {}) {
+        auto seg = Segmenter::create(bytes, opts);
         CHECK(seg);
         Results result;
         Compositor comp;
@@ -182,23 +182,45 @@ namespace {
 int main() {
     differential_kernels();
     auto bytes = model();
-    Results reference, filtered;
+    Results reference, reference_q8, reference_q8_avx512, filtered;
     for (auto backend : backends()) {
         set_simd_backend_override(backend);
         check_contracts();
         auto prediction = inference(bytes, 4);
+        auto prediction_q8 = inference(bytes, 4, {.quantize_int8 = true});
         auto sequence = effects();
         if (backend == SimdBackend::Baseline) {
             reference = prediction;
+            reference_q8 = prediction_q8;
             filtered = sequence;
         }
+        if (backend == SimdBackend::Avx512)
+            reference_q8_avx512 = prediction_q8;
         float model_delta = compare("inference", reference.masks, prediction.masks, 5.e-4F);
+        // Discrete INT8 quantization across 36 layers amplifies 1-ULP FMA vs non-FMA rounding
+        // in preceding FP32 ops on synthetic boundary inputs; verify tight MAE across all backends
+        // and strict <= 5e-4 parity between AVX-512 and AVX-512-VNNI.
+        double q8_sum = 0.0;
+        float q8_max = 0.0F;
+        CHECK(reference_q8.masks.size() == prediction_q8.masks.size() && !reference_q8.masks.empty());
+        for (size_t i = 0; i < reference_q8.masks.size(); ++i) {
+            const float d = std::abs(reference_q8.masks[i] - prediction_q8.masks[i]);
+            CHECK(std::isfinite(d));
+            q8_sum += d;
+            q8_max = std::max(q8_max, d);
+        }
+        const float q8_mae = static_cast<float>(q8_sum / static_cast<double>(reference_q8.masks.size()));
+        CHECK(q8_mae <= 2.e-2F);
+        if (backend == SimdBackend::Avx512Vnni && !reference_q8_avx512.masks.empty())
+            compare("inference_q8_vnni_vs_avx512", reference_q8_avx512.masks, prediction_q8.masks, 5.e-4F);
         float filter_delta = compare("guidance", filtered.masks, sequence.masks, 5.e-4F);
         float byte_delta = std::max(compare("pipeline", reference.images, prediction.images, 1),
                                     compare("effects", filtered.images, sequence.images, 1));
-        std::printf("Backend %d max abs delta, model %.8g, guided EMA %.8g, pixels %.0f\n",
+        std::printf("Backend %d max abs delta, model %.8g, int8 mae %.6g (max %.6g), guided EMA %.8g, pixels %.0f\n",
                     int(backend),
                     model_delta,
+                    q8_mae,
+                    q8_max,
                     filter_delta,
                     byte_delta);
         auto expected = inference(bytes, 1);
@@ -209,6 +231,28 @@ int main() {
                 gate.arrive_and_wait();
                 CHECK(inference(bytes, 1) == expected);
             });
+    }
+    // Report INT8 vs FP32 mask quality across the 4 test frames.
+    {
+        std::vector<float> diffs(reference.masks.size());
+        double sum_abs = 0.0;
+        size_t inter = 0, uni = 0;
+        for (size_t i = 0; i < reference.masks.size(); ++i) {
+            const float a = reference.masks[i];
+            const float b = reference_q8.masks[i];
+            const float d = std::abs(a - b);
+            diffs[i] = d;
+            sum_abs += d;
+            const bool fa = a >= 0.5F, fb = b >= 0.5F;
+            inter += (fa && fb) ? 1u : 0u;
+            uni += (fa || fb) ? 1u : 0u;
+        }
+        std::ranges::sort(diffs);
+        const float mae = static_cast<float>(sum_abs / static_cast<double>(diffs.size()));
+        const float p99 = diffs[diffs.size() * 99 / 100];
+        const float mx = diffs.back();
+        const float iou = uni > 0 ? static_cast<float>(inter) / static_cast<float>(uni) : 1.0F;
+        std::printf("INT8 vs FP32 mask quality: MAE=%.6f p99=%.6f max=%.6f IoU@0.5=%.6f\n", mae, p99, mx, iou);
     }
     std::puts("Four concurrent independent pipelines matched serial results exactly on each backend");
 }

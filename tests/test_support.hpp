@@ -35,6 +35,8 @@ namespace test {
             result.push_back(SimdBackend::Avx2);
         if (cpu_supports_avx512())
             result.push_back(SimdBackend::Avx512);
+        if (cpu_supports_avx512_vnni())
+            result.push_back(SimdBackend::Avx512Vnni);
         return result;
     }
 

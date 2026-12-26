@@ -339,6 +339,95 @@ namespace dseg::detail {
             }
         }
 
+        void conv1x1_q8_nchw_scalar(const float* input,
+                                    const int8_t* weights_packed,
+                                    const float* weight_scales,
+                                    const int32_t* weight_col_sums,
+                                    const float* bias,
+                                    uint8_t* q_scratch,
+                                    float* output,
+                                    int cin,
+                                    int cout,
+                                    int spatial,
+                                    FusedActivation act) {
+            if (cin <= 0 || cout <= 0 || spatial <= 0)
+                return;
+            const size_t s_count = static_cast<size_t>(spatial);
+            const size_t total_in = static_cast<size_t>(cin) * s_count;
+            float x_min = input[0];
+            float x_max = input[0];
+            for (size_t i = 1; i < total_in; ++i) {
+                const float v = input[i];
+                if (v < x_min)
+                    x_min = v;
+                if (v > x_max)
+                    x_max = v;
+            }
+            const float range = x_max - x_min;
+            float x_scale = 0.0F;
+            float inv_x_scale = 0.0F;
+            if (std::isfinite(range) && range > 1.0e-30F) {
+                x_scale = range * (1.0F / 255.0F);
+                inv_x_scale = 255.0F / range;
+            }
+
+            const size_t cin_pad = (static_cast<size_t>(cin) + 3u) & ~size_t{3u};
+            const size_t cin4 = cin_pad / 4u;
+            const size_t s_tile = conv1x1_q8_tile_spatial(cin, spatial);
+
+            for (size_t s0 = 0; s0 < s_count; s0 += s_tile) {
+                const size_t s_len = std::min(s_tile, s_count - s0);
+                // Pack [s_len, cin_pad] as [ic4, s, 4] in q_scratch.
+                for (size_t ic4 = 0; ic4 < cin4; ++ic4) {
+                    const size_t ic_base = ic4 * 4u;
+                    uint8_t* dst = q_scratch + ic4 * s_len * 4u;
+                    for (size_t s = 0; s < s_len; ++s) {
+                        for (size_t k = 0; k < 4u; ++k) {
+                            const size_t ic = ic_base + k;
+                            if (ic < static_cast<size_t>(cin)) {
+                                const float v = input[ic * s_count + s0 + s];
+                                const float q = std::clamp((v - x_min) * inv_x_scale, 0.0F, 255.0F);
+                                dst[s * 4u + k] = static_cast<uint8_t>(std::lrintf(q));
+                            } else {
+                                dst[s * 4u + k] = 0;
+                            }
+                        }
+                    }
+                }
+
+                const int oc_blk_end = cout & ~7;
+                for (int oc = 0; oc < cout; ++oc) {
+                    const float ws = weight_scales[oc];
+                    const float eff_scale = x_scale * ws;
+                    const float eff_bias =
+                        (bias ? bias[oc] : 0.0F) + x_min * ws * static_cast<float>(weight_col_sums[oc]);
+                    float* out_row = output + static_cast<size_t>(oc) * s_count + s0;
+                    const bool in_blk8 = oc < oc_blk_end;
+                    const int oc_blk = oc & ~7;
+                    const int oc_sub = oc & 7;
+                    const int8_t* w_base =
+                        in_blk8 ? (weights_packed + static_cast<size_t>(oc_blk) * cin_pad + static_cast<size_t>(oc_sub) * 4u)
+                                : (weights_packed + static_cast<size_t>(oc) * cin_pad);
+                    const size_t w_step = in_blk8 ? 32u : 4u;
+
+                    for (size_t s = 0; s < s_len; ++s) {
+                        int32_t acc = 0;
+                        const int8_t* w_ptr = w_base;
+                        for (size_t ic4 = 0; ic4 < cin4; ++ic4) {
+                            const uint8_t* x_ptr = q_scratch + (ic4 * s_len + s) * 4u;
+                            acc += static_cast<int32_t>(x_ptr[0]) * static_cast<int32_t>(w_ptr[0]) +
+                                   static_cast<int32_t>(x_ptr[1]) * static_cast<int32_t>(w_ptr[1]) +
+                                   static_cast<int32_t>(x_ptr[2]) * static_cast<int32_t>(w_ptr[2]) +
+                                   static_cast<int32_t>(x_ptr[3]) * static_cast<int32_t>(w_ptr[3]);
+                            w_ptr += w_step;
+                        }
+                        const float val = static_cast<float>(acc) * eff_scale + eff_bias;
+                        out_row[s] = apply_activation_scalar(val, act);
+                    }
+                }
+            }
+        }
+
         void depthwise_conv_nchw_scalar(const float* input,
                                         const float* weights,
                                         const float* bias,
@@ -515,6 +604,7 @@ namespace dseg::detail {
             &composite_row_from_rgba_scalar,
             &resize_rgba_to_planar_chw_scalar,
             &conv1x1_nchw_scalar,
+            &conv1x1_q8_nchw_scalar,
             &depthwise_conv_nchw_scalar,
             &conv3x3_s2_nchw_scalar,
             &resize_bilinear_nchw_scalar,
@@ -1096,6 +1186,7 @@ namespace dseg::detail {
             &composite_row_from_rgba_sse2,
             &resize_rgba_to_planar_chw_sse2,
             &conv1x1_nchw_sse2,
+            &conv1x1_q8_nchw_scalar,
             &depthwise_conv_nchw_sse2,
             &conv3x3_s2_nchw_scalar,
             &resize_bilinear_nchw_scalar,
@@ -1643,6 +1734,7 @@ namespace dseg::detail {
             &composite_row_from_rgba_neon,
             &resize_rgba_to_planar_chw_neon,
             &conv1x1_nchw_neon,
+            &conv1x1_q8_nchw_scalar,
             &depthwise_conv_nchw_neon,
             &conv3x3_s2_nchw_scalar,
             &resize_bilinear_nchw_scalar,
@@ -1908,6 +2000,7 @@ namespace dseg::detail {
             &composite_row_from_rgba_scalar,
             &resize_rgba_to_planar_chw_scalar,
             &conv1x1_nchw_wasm,
+            &conv1x1_q8_nchw_scalar,
             &depthwise_conv_nchw_wasm,
             &conv3x3_s2_nchw_scalar,
             &resize_bilinear_nchw_scalar,
@@ -2003,6 +2096,26 @@ namespace dseg::detail {
 #endif
         }
 
+        bool detect_avx512_vnni() noexcept {
+#if defined(DSEG_X86_RTCD) && defined(DSEG_HAVE_AVX512_VNNI) && (defined(__x86_64__) || defined(_M_X64))
+            if (!detect_avx512())
+                return false;
+            uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+#if defined(_MSC_VER)
+            int info[4]{};
+            __cpuidex(info, 7, 0);
+            ecx = static_cast<uint32_t>(info[2]);
+            return (ecx & (1u << 11)) != 0;
+#else
+            if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx))
+                return false;
+            return (ecx & (1u << 11)) != 0;
+#endif
+#else
+            return false;
+#endif
+        }
+
 #ifdef DSEG_ENABLE_TEST_HOOKS
         constinit std::atomic<SimdBackend> g_override{SimdBackend::Auto};
 #endif
@@ -2013,7 +2126,62 @@ namespace dseg::detail {
 #ifdef DSEG_HAVE_AVX512
     const EffectsOps& get_avx512_ops() noexcept;
 #endif
+#ifdef DSEG_HAVE_AVX512_VNNI
+    const EffectsOps& get_avx512_vnni_ops() noexcept;
 #endif
+#endif
+
+    void pack_conv1x1_weights_q8(const float* weights,
+                                 int cin,
+                                 int cout,
+                                 int8_t* weights_packed,
+                                 float* weight_scales,
+                                 int32_t* weight_col_sums) noexcept {
+        if (cin <= 0 || cout <= 0)
+            return;
+        const size_t cin_sz = static_cast<size_t>(cin);
+        const size_t cin_pad = (cin_sz + 3u) & ~size_t{3u};
+        const size_t cin4 = cin_pad / 4u;
+        const int oc_blk_end = cout & ~7;
+
+        for (int oc = 0; oc < cout; ++oc) {
+            const float* w_row = weights + static_cast<size_t>(oc) * cin_sz;
+            float max_abs = 0.0F;
+            for (size_t ic = 0; ic < cin_sz; ++ic) {
+                const float a = std::abs(w_row[ic]);
+                if (a > max_abs)
+                    max_abs = a;
+            }
+            const float scale = (std::isfinite(max_abs) && max_abs > 1.0e-30F) ? (max_abs / 127.0F) : 0.0F;
+            const float inv_scale = scale > 0.0F ? (127.0F / max_abs) : 0.0F;
+            weight_scales[oc] = scale;
+
+            const bool in_blk8 = oc < oc_blk_end;
+            const int oc_blk = oc & ~7;
+            const int oc_sub = oc & 7;
+            int8_t* dst_base =
+                in_blk8 ? (weights_packed + static_cast<size_t>(oc_blk) * cin_pad + static_cast<size_t>(oc_sub) * 4u)
+                        : (weights_packed + static_cast<size_t>(oc) * cin_pad);
+            const size_t dst_step = in_blk8 ? 32u : 4u;
+
+            int32_t col_sum = 0;
+            for (size_t ic4 = 0; ic4 < cin4; ++ic4) {
+                int8_t* dst = dst_base + ic4 * dst_step;
+                for (size_t k = 0; k < 4u; ++k) {
+                    const size_t ic = ic4 * 4u + k;
+                    if (ic < cin_sz) {
+                        const float scaled = std::clamp(w_row[ic] * inv_scale, -127.0F, 127.0F);
+                        const int32_t q = static_cast<int32_t>(std::lrintf(scaled));
+                        dst[k] = static_cast<int8_t>(q);
+                        col_sum += q;
+                    } else {
+                        dst[k] = 0;
+                    }
+                }
+            }
+            weight_col_sums[oc] = col_sum;
+        }
+    }
 
     bool cpu_supports_avx2_fma() noexcept {
         static constinit std::atomic<int> supported{-1};
@@ -2031,6 +2199,17 @@ namespace dseg::detail {
         int value = supported.load(std::memory_order_acquire);
         if (value == -1) {
             const int detected = detect_avx512();
+            if (supported.compare_exchange_strong(value, detected, std::memory_order_acq_rel))
+                return detected;
+        }
+        return value != 0;
+    }
+
+    bool cpu_supports_avx512_vnni() noexcept {
+        static constinit std::atomic<int> supported{-1};
+        int value = supported.load(std::memory_order_acquire);
+        if (value == -1) {
+            const int detected = detect_avx512_vnni();
             if (supported.compare_exchange_strong(value, detected, std::memory_order_acq_rel))
                 return detected;
         }
@@ -2058,7 +2237,14 @@ namespace dseg::detail {
         if (requested == SimdBackend::Avx512)
             return cpu_supports_avx512() ? SimdBackend::Avx512
                                          : (cpu_supports_avx2_fma() ? SimdBackend::Avx2 : SimdBackend::Baseline);
+        if (requested == SimdBackend::Avx512Vnni)
+            return cpu_supports_avx512_vnni()
+                       ? SimdBackend::Avx512Vnni
+                       : (cpu_supports_avx512() ? SimdBackend::Avx512
+                                                : (cpu_supports_avx2_fma() ? SimdBackend::Avx2 : SimdBackend::Baseline));
 #endif
+        if (cpu_supports_avx512_vnni())
+            return SimdBackend::Avx512Vnni;
         if (cpu_supports_avx512())
             return SimdBackend::Avx512;
         return cpu_supports_avx2_fma() ? SimdBackend::Avx2 : SimdBackend::Baseline;
@@ -2067,6 +2253,10 @@ namespace dseg::detail {
     const EffectsOps& get_effects_ops() noexcept {
         const auto backend = active_simd_backend();
 #ifdef DSEG_X86_RTCD
+#ifdef DSEG_HAVE_AVX512_VNNI
+        if (backend == SimdBackend::Avx512Vnni)
+            return get_avx512_vnni_ops();
+#endif
 #ifdef DSEG_HAVE_AVX512
         if (backend == SimdBackend::Avx512)
             return get_avx512_ops();

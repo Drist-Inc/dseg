@@ -153,10 +153,28 @@ namespace test {
         fill(weights, 1);
         fill(bias, 0.5F);
         fill(conv3, 0.2F);
+        constexpr int q_cin = 19, q_cout = 11;
+        Buffer<float> q_in(q_cin * n), q_wf(q_cout * q_cin), q_bias(q_cout);
+        fill(q_in, scale);
+        fill(q_wf, 0.5F);
+        fill(q_bias, 0.25F);
+        Buffer<int8_t> q_wp(conv1x1_q8_packed_weight_bytes(q_cin, q_cout));
+        Buffer<float> q_ws(q_cout);
+        Buffer<int32_t> q_cs(q_cout);
+        pack_conv1x1_weights_q8(q_wf.data(), q_cin, q_cout, q_wp.data(), q_ws.data(), q_cs.data());
+        freeze(q_wp);
+        freeze(q_ws);
+        freeze(q_cs);
+        Buffer<uint8_t> q_scratch(conv1x1_q8_scratch_bytes(q_cin, n));
         for (auto act : {FusedActivation::None, FusedActivation::Relu, FusedActivation::HardSwish}) {
             const auto* add = act == FusedActivation::None ? nullptr : bias.data();
+            const auto* q_add = act == FusedActivation::None ? nullptr : q_bias.data();
             floats("conv1x1", n * 7, [&](auto out) {
                 ops.conv1x1_nchw(input.data(), weights.data(), add, out, 3, 7, n, act);
+            });
+            floats("conv1x1_q8", n * q_cout, [&](auto out) {
+                ops.conv1x1_q8_nchw(
+                    q_in.data(), q_wp.data(), q_ws.data(), q_cs.data(), q_add, q_scratch.data(), out, q_cin, q_cout, n, act);
             });
             Buffer<float> sp1_in(19), sp1_w(7 * 19);
             fill(sp1_in, scale);

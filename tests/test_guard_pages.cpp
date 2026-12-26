@@ -147,6 +147,8 @@ namespace {
         blob.read_only();
         auto seg = Segmenter::create(blob);
         CHECK(seg);
+        auto seg_q8 = Segmenter::create(blob, {.quantize_int8 = true});
+        CHECK(seg_q8);
         const int stride = 4 * w + 5;
         Guard<uint8_t> bgra((h - 1) * stride + w * 4);
         pattern(bgra, 42);
@@ -158,6 +160,9 @@ namespace {
         auto prediction = (*seg)->process(bgra, w, h, stride);
         CHECK(prediction);
         check_mask(*prediction);
+        auto prediction_q8 = (*seg_q8)->process(bgra, w, h, stride);
+        CHECK(prediction_q8);
+        check_mask(*prediction_q8);
         std::ranges::copy(*prediction, mask.begin());
         mask.read_only();
         Compositor comp;

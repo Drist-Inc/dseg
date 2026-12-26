@@ -15,7 +15,13 @@ namespace dseg {
         static constexpr int kMaskHeight = 144;
         static constexpr size_t kMaskPixels = static_cast<size_t>(kMaskWidth) * kMaskHeight;
 
+        struct Options {
+            bool quantize_int8 = false;
+        };
+
         static std::expected<std::unique_ptr<Segmenter>, std::string> create(std::span<const std::byte> model);
+        static std::expected<std::unique_ptr<Segmenter>, std::string> create(std::span<const std::byte> model,
+                                                                             Options options);
         ~Segmenter();
 
         // Bilinearly resizes RGBA input into planar float CHW in [-1, 1] (3 * kMaskPixels floats).

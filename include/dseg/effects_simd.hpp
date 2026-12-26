@@ -10,8 +10,9 @@ namespace dseg::detail {
         Auto = -1,
         Scalar = 0,
         Baseline = 1, // SSE2 on x86_64, NEON on arm64, SIMD128 on wasm32, scalar elsewhere
-        Avx2 = 2,     // x86_64 AVX2 + FMA
-        Avx512 = 3,   // x86_64 AVX-512F + AVX-512VL + AVX2 + FMA
+        Avx2 = 2,       // x86_64 AVX2 + FMA
+        Avx512 = 3,     // x86_64 AVX-512F + AVX-512VL + AVX2 + FMA
+        Avx512Vnni = 4, // x86_64 AVX-512F + AVX-512VL + AVX-512VNNI + AVX2 + FMA
     };
 
     enum class FusedActivation : uint8_t
@@ -127,6 +128,17 @@ namespace dseg::detail {
                              int cout,
                              int spatial,
                              FusedActivation act) = nullptr;
+        void (*conv1x1_q8_nchw)(const float* input,
+                                const int8_t* weights_packed,
+                                const float* weight_scales,
+                                const int32_t* weight_col_sums,
+                                const float* bias,
+                                uint8_t* q_scratch,
+                                float* output,
+                                int cin,
+                                int cout,
+                                int spatial,
+                                FusedActivation act) = nullptr;
         void (*depthwise_conv_nchw)(const float* input,
                                     const float* weights,
                                     const float* bias,
@@ -178,9 +190,45 @@ namespace dseg::detail {
         void (*global_avg_pool_nchw)(const float* input, float* output, int channels, size_t plane) = nullptr;
     };
 
+    // Helpers for INT8 Conv1x1 weight packing and L1-tiled activation scratch sizing.
+    inline size_t conv1x1_q8_tile_spatial(int cin, int spatial) noexcept {
+        if (cin <= 0 || spatial <= 0)
+            return 0;
+        const size_t cin_pad = (static_cast<size_t>(cin) + 3u) & ~size_t{3u};
+        const size_t spatial_pad = (static_cast<size_t>(spatial) + 31u) & ~size_t{31u};
+        size_t tile = (16384u / cin_pad) & ~size_t{31u};
+        if (tile < 32u)
+            tile = 32u;
+        if (tile > 256u)
+            tile = 256u;
+        return spatial_pad < tile ? spatial_pad : tile;
+    }
+
+    inline size_t conv1x1_q8_scratch_bytes(int cin, int spatial) noexcept {
+        if (cin <= 0 || spatial <= 0)
+            return 0;
+        const size_t cin_pad = (static_cast<size_t>(cin) + 3u) & ~size_t{3u};
+        return conv1x1_q8_tile_spatial(cin, spatial) * cin_pad;
+    }
+
+    inline size_t conv1x1_q8_packed_weight_bytes(int cin, int cout) noexcept {
+        if (cin <= 0 || cout <= 0)
+            return 0;
+        const size_t cin_pad = (static_cast<size_t>(cin) + 3u) & ~size_t{3u};
+        return static_cast<size_t>(cout) * cin_pad;
+    }
+
+    void pack_conv1x1_weights_q8(const float* weights,
+                                 int cin,
+                                 int cout,
+                                 int8_t* weights_packed,
+                                 float* weight_scales,
+                                 int32_t* weight_col_sums) noexcept;
+
     // Runtime CPU detection (lock-free cached).
     bool cpu_supports_avx2_fma() noexcept;
     bool cpu_supports_avx512() noexcept;
+    bool cpu_supports_avx512_vnni() noexcept;
 
     // Active dispatch table (respects test override if set).
     const EffectsOps& get_effects_ops() noexcept;

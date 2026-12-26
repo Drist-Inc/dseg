@@ -247,6 +247,21 @@ namespace dseg {
         std::vector<int> rz_y1;
         std::vector<float> rz_wy;
 
+        // Optional offline-quantized INT8 Conv1x1 buffers (64-byte aligned).
+        struct QuantizedConv1x1 {
+            size_t w_offset = 0;
+            size_t scale_offset = 0;
+            size_t col_sum_offset = 0;
+        };
+        std::vector<int32_t> op_q8_index;
+        std::vector<QuantizedConv1x1> q8_ops;
+        std::vector<int8_t> q8_weights;
+        size_t q8_weights_base = 0;
+        std::vector<float> q8_scales;
+        std::vector<int32_t> q8_col_sums;
+        std::vector<uint8_t> q8_scratch;
+        size_t q8_scratch_base = 0;
+
         size_t arena_base_offset = 0;
 
         float* tensor_ptr(uint32_t tid) noexcept {
@@ -256,7 +271,75 @@ namespace dseg {
             return arena.data() + arena_base_offset + slot_offsets[tensors[tid].slot];
         }
 
-        static std::expected<std::unique_ptr<Impl>, std::string> parse_dseg(std::span<const std::byte> data);
+        static std::expected<std::unique_ptr<Impl>, std::string> parse_dseg(std::span<const std::byte> data,
+                                                                            Options options);
+
+        void prepare_q8_conv1x1() {
+            op_q8_index.assign(ops.size(), -1);
+            size_t total_w_bytes = 0;
+            size_t total_oc = 0;
+            size_t max_scratch = 0;
+
+            for (size_t i = 0; i < ops.size(); ++i) {
+                const OpDesc& op = ops[i];
+                if (op.kind != OpKind::Conv2d || op.groups != 1 || op.kh != 1 || op.kw != 1 || op.sh != 1 ||
+                    op.sw != 1 || op.pad_t != 0 || op.pad_l != 0 || op.pad_b != 0 || op.pad_r != 0)
+                    continue;
+                const TensorDesc& td_in0 = tensors[op.in0];
+                const TensorDesc& td_out = tensors[op.out];
+                if (td_in0.h != td_out.h || td_in0.w != td_out.w)
+                    continue;
+                const int cin = static_cast<int>(td_in0.c);
+                const int cout = static_cast<int>(td_out.c);
+                const int spatial = static_cast<int>(td_out.h * td_out.w);
+                if (spatial < 16 || cin < 16 || cout < 16)
+                    continue;
+
+                QuantizedConv1x1 q{};
+                q.w_offset = total_w_bytes;
+                q.scale_offset = total_oc;
+                q.col_sum_offset = total_oc;
+                op_q8_index[i] = static_cast<int32_t>(q8_ops.size());
+                q8_ops.push_back(q);
+
+                const size_t w_bytes = detail::conv1x1_q8_packed_weight_bytes(cin, cout);
+                total_w_bytes += (w_bytes + 63u) & ~size_t{63u};
+                total_oc += static_cast<size_t>(cout);
+                max_scratch = std::max(max_scratch, detail::conv1x1_q8_scratch_bytes(cin, spatial));
+            }
+
+            if (q8_ops.empty())
+                return;
+
+            q8_weights.assign(total_w_bytes + 64u, 0);
+            const auto w_addr = reinterpret_cast<uintptr_t>(q8_weights.data());
+            const size_t w_mis = static_cast<size_t>(w_addr & 63u);
+            q8_weights_base = w_mis == 0u ? 0u : (64u - w_mis);
+
+            q8_scales.assign(total_oc, 0.0F);
+            q8_col_sums.assign(total_oc, 0);
+
+            q8_scratch.assign(max_scratch + 64u, 0);
+            const auto s_addr = reinterpret_cast<uintptr_t>(q8_scratch.data());
+            const size_t s_mis = static_cast<size_t>(s_addr & 63u);
+            q8_scratch_base = s_mis == 0u ? 0u : (64u - s_mis);
+
+            for (size_t i = 0; i < ops.size(); ++i) {
+                const int32_t qi = op_q8_index[i];
+                if (qi < 0)
+                    continue;
+                const OpDesc& op = ops[i];
+                const TensorDesc& td_in0 = tensors[op.in0];
+                const TensorDesc& td_out = tensors[op.out];
+                const QuantizedConv1x1& q = q8_ops[static_cast<size_t>(qi)];
+                detail::pack_conv1x1_weights_q8(weights.data() + op.w_offset,
+                                                static_cast<int>(td_in0.c),
+                                                static_cast<int>(td_out.c),
+                                                q8_weights.data() + q8_weights_base + q.w_offset,
+                                                q8_scales.data() + q.scale_offset,
+                                                q8_col_sums.data() + q.col_sum_offset);
+            }
+        }
 
         void resize_input(std::span<const uint8_t> rgba, int width, int height, int stride) {
             if (width != input_width) {
@@ -282,7 +365,8 @@ namespace dseg {
 
         void run_graph() {
             const auto& kops = detail::get_effects_ops();
-            for (const OpDesc& op : ops) {
+            for (size_t op_idx = 0; op_idx < ops.size(); ++op_idx) {
+                const OpDesc& op = ops[op_idx];
                 const TensorDesc& td_in0 = tensors[op.in0];
                 const TensorDesc& td_out = tensors[op.out];
                 const float* in0 = tensor_ptr(op.in0);
@@ -295,14 +379,30 @@ namespace dseg {
                         if (op.groups == 1 && op.kh == 1 && op.kw == 1 && op.sh == 1 && op.sw == 1 && op.pad_t == 0 &&
                             op.pad_l == 0 && op.pad_b == 0 && op.pad_r == 0 && td_in0.h == td_out.h &&
                             td_in0.w == td_out.w) {
-                            kops.conv1x1_nchw(in0,
-                                              w,
-                                              b,
-                                              out,
-                                              static_cast<int>(td_in0.c),
-                                              static_cast<int>(td_out.c),
-                                              static_cast<int>(td_out.h * td_out.w),
-                                              op.fuse_act);
+                            const int32_t qi = op_idx < op_q8_index.size() ? op_q8_index[op_idx] : -1;
+                            if (qi >= 0) {
+                                const QuantizedConv1x1& q = q8_ops[static_cast<size_t>(qi)];
+                                kops.conv1x1_q8_nchw(in0,
+                                                     q8_weights.data() + q8_weights_base + q.w_offset,
+                                                     q8_scales.data() + q.scale_offset,
+                                                     q8_col_sums.data() + q.col_sum_offset,
+                                                     b,
+                                                     q8_scratch.data() + q8_scratch_base,
+                                                     out,
+                                                     static_cast<int>(td_in0.c),
+                                                     static_cast<int>(td_out.c),
+                                                     static_cast<int>(td_out.h * td_out.w),
+                                                     op.fuse_act);
+                            } else {
+                                kops.conv1x1_nchw(in0,
+                                                  w,
+                                                  b,
+                                                  out,
+                                                  static_cast<int>(td_in0.c),
+                                                  static_cast<int>(td_out.c),
+                                                  static_cast<int>(td_out.h * td_out.w),
+                                                  op.fuse_act);
+                            }
                         } else if (op.groups == td_in0.c && td_in0.c == td_out.c) {
                             kops.depthwise_conv_nchw(in0,
                                                      w,
@@ -484,7 +584,7 @@ namespace dseg {
     };
 
     std::expected<std::unique_ptr<Segmenter::Impl>, std::string>
-    Segmenter::Impl::parse_dseg(std::span<const std::byte> data) {
+    Segmenter::Impl::parse_dseg(std::span<const std::byte> data, Options options) {
         if (data.size() < kHeaderBytes)
             return std::unexpected("Camera segmentation model header is truncated");
         if (std::to_integer<char>(data[0]) != 'D' || std::to_integer<char>(data[1]) != 'S' ||
@@ -740,6 +840,8 @@ namespace dseg {
         const auto addr = reinterpret_cast<uintptr_t>(impl->arena.data());
         const size_t misalign = static_cast<size_t>(addr & 63u);
         impl->arena_base_offset = misalign == 0 ? 0u : (64u - misalign) / sizeof(float);
+        if (options.quantize_int8)
+            impl->prepare_q8_conv1x1();
         return impl;
     }
 
@@ -776,12 +878,17 @@ namespace dseg {
     Segmenter::~Segmenter() = default;
 
     std::expected<std::unique_ptr<Segmenter>, std::string> Segmenter::create(std::span<const std::byte> model) {
+        return create(model, Options{});
+    }
+
+    std::expected<std::unique_ptr<Segmenter>, std::string> Segmenter::create(std::span<const std::byte> model,
+                                                                             Options options) {
         if (model.empty())
             return std::unexpected("Camera segmentation model is empty");
 #if defined(__cpp_exceptions)
         try {
 #endif
-            auto parsed = Impl::parse_dseg(model);
+            auto parsed = Impl::parse_dseg(model, options);
             if (!parsed)
                 return std::unexpected(std::move(parsed.error()));
             return std::unique_ptr<Segmenter>(new Segmenter(std::move(*parsed)));

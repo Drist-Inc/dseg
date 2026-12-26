@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.21)
 project(dseg VERSION 1.0.0 LANGUAGES CXX)
 
+include(cmake/ReproducibleBuild.cmake)
+
 option(DSEG_BUILD_TESTS "Build SIMD validation tests" ${PROJECT_IS_TOP_LEVEL})
 option(DSEG_BUILD_BENCH "Build the CPU benchmark" ${PROJECT_IS_TOP_LEVEL})
 option(DSEG_ENABLE_TEST_HOOKS "Expose process-wide backend overrides" OFF)

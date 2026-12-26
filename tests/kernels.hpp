@@ -111,6 +111,56 @@ namespace test {
         blend("blend_rgb", ops.composite_row_from_rgb, rgb.data(), rgb.data());
         blend("blend_rgba", ops.composite_row_from_rgba, bgra.data(), bgra.data() + (h - 1) * stride);
 
+        // In-range [0, 255] upsampled RGB background (exercises fast Q6 blur compositing path).
+        {
+            const int small_w = std::max(1, w / 2);
+            Buffer<float> rgb_u8(small_w * 3);
+            for (auto& v : rgb_u8) v = static_cast<float>(rng() % 2551) * 0.1F;
+            freeze(rgb_u8);
+            Buffer<int> bx0(w), bx1(w);
+            Buffer<float> bwx(w);
+            for (int i = 0; i < w; ++i) {
+                const float pos = std::clamp((static_cast<float>(i) + 0.5F) * static_cast<float>(small_w) /
+                                                 static_cast<float>(w) -
+                                             0.5F,
+                                             0.0F,
+                                             static_cast<float>(small_w - 1));
+                const int f = static_cast<int>(pos);
+                bx0[i] = f;
+                bx1[i] = std::min(f + 1, small_w - 1);
+                bwx[i] = pos - static_cast<float>(f);
+            }
+            freeze(bx0);
+            freeze(bx1);
+            freeze(bwx);
+            Buffer<uint8_t> out(w * 4);
+            std::fill(out.begin(), out.end(), 0xa5);
+            ops.composite_row_from_rgb(bgra.data() + (h - 1) * stride,
+                                       out.data(),
+                                       w,
+                                       mask.data(),
+                                       wx.data(),
+                                       0.31F,
+                                       w,
+                                       x0.data(),
+                                       x1.data(),
+                                       wx.data(),
+                                       mv.data(),
+                                       rgb_u8.data(),
+                                       rgb_u8.data(),
+                                       0.47F,
+                                       small_w,
+                                       bx0.data(),
+                                       bx1.data(),
+                                       bwx.data(),
+                                       r.data(),
+                                       g.data(),
+                                       b.data());
+            std::span<const uint8_t> image(out.data(), 4 * w);
+            check_image(image, w);
+            report("blend_rgb_u8range", image);
+        }
+
         // Identity 1:1 RGBA replace fast path (bg_wy == 0, bg_x0[x] == x, bg_wx[x] == 0).
         {
             Buffer<int> id_x(w);
@@ -237,5 +287,117 @@ namespace test {
         fill(ch_scale, 2.0F);
         floats("mul_channel_nchw", n * 3, [&](auto out) { ops.mul_channel_nchw(input.data(), ch_scale.data(), out, 3, n); });
         floats("global_avg_pool", 3, [&](auto out) { ops.global_avg_pool_nchw(input.data(), out, 3, n); });
+
+        // Guided filter coefficients, EMA, premul_blur_row, and normalize_blur_rgb.
+        {
+            Buffer<float> mi(n), mp(n), mip(n), mii(n);
+            fill(mi, scale);
+            fill(mp, scale);
+            fill(mip, scale);
+            fill(mii, scale);
+            Buffer<float> ga(n), gb(n);
+            std::fill(ga.begin(), ga.end(), nan_value);
+            std::fill(gb.begin(), gb.end(), nan_value);
+            const float gf_eps = 0.1F * std::max(1.0F, scale * scale);
+            ops.guided_filter_coeffs(mi.data(), mp.data(), mip.data(), mii.data(), ga.data(), gb.data(), n, gf_eps);
+            for (float v : ga) CHECK(std::isfinite(v));
+            for (float v : gb) CHECK(std::isfinite(v));
+            report("gf_a", std::span<const float>(ga.data(), n));
+            report("gf_b", std::span<const float>(gb.data(), n));
+
+            Buffer<float> ema(n), ema_a(n), ema_b(n), ema_g(n);
+            const float ema_scale = std::min(scale, 2.0F);
+            fill(ema_a, ema_scale);
+            fill(ema_b, ema_scale);
+            fill(ema_g, ema_scale);
+            std::fill(ema.begin(), ema.end(), nan_value);
+            ops.guided_filter_ema(ema_a.data(), ema_b.data(), ema_g.data(), ema.data(), n, false, 0.05F, 4.0F, 0.30F);
+            for (float v : ema) CHECK(std::isfinite(v));
+            report("gf_ema_init", std::span<const float>(ema.data(), n));
+            ops.guided_filter_ema(ema_b.data(), ema_a.data(), ema_g.data(), ema.data(), n, true, 0.05F, 4.0F, 0.30F);
+            for (float v : ema) CHECK(std::isfinite(v));
+            report("gf_ema_step", std::span<const float>(ema.data(), n));
+        }
+        floats("premul_blur_row", w * 4, [&](auto out) {
+            ops.premul_blur_row(
+                rgb.data(), mask.data(), wx.data(), 0.37F, w, x0.data(), x1.data(), wx.data(), mv.data(), out, w, 1.15F);
+        });
+        {
+            Buffer<float> premul(n * 4);
+            for (int i = 0; i < n; ++i) {
+                premul[i * 4 + 0] = (static_cast<float>(rng() % 2001) - 1000) * 0.001F * scale;
+                premul[i * 4 + 1] = (static_cast<float>(rng() % 2001) - 1000) * 0.001F * scale;
+                premul[i * 4 + 2] = (static_cast<float>(rng() % 2001) - 1000) * 0.001F * scale;
+                premul[i * 4 + 3] = (i % 5 == 0) ? 0.0F : static_cast<float>(rng() % 1001) * 0.001F;
+            }
+            freeze(premul);
+            floats("normalize_blur_rgb", n * 3, [&](auto out) {
+                std::copy_n(input.data(), n * 3, out);
+                ops.normalize_blur_rgb(premul.data(), out, n, 1e-4F, 20.0F);
+            });
+        }
+
+        // Cached 2-row upsample + compositing kernels.
+        {
+            const int small_w = std::max(1, w / 2);
+            Buffer<float> m_row(small_w), rgb_u8(small_w * 3);
+            for (auto& v : m_row) v = static_cast<float>(rng() % 1001) * 0.001F;
+            for (auto& v : rgb_u8) v = static_cast<float>(rng() % 2551) * 0.1F;
+            freeze(m_row);
+            freeze(rgb_u8);
+            Buffer<int> ux(w), ux2(w);
+            Buffer<float> uwx(w);
+            for (int i = 0; i < w; ++i) {
+                const float pos = std::clamp(
+                    (static_cast<float>(i) + 0.5F) * static_cast<float>(small_w) / static_cast<float>(w) - 0.5F,
+                    0.0F,
+                    static_cast<float>(small_w - 1));
+                const int f = static_cast<int>(pos);
+                ux[i] = f;
+                ux2[i] = std::min(f + 1, small_w - 1);
+                uwx[i] = pos - static_cast<float>(f);
+            }
+            freeze(ux);
+            freeze(ux2);
+            freeze(uwx);
+
+            Buffer<int16_t> m_q0(w), m_q1(w);
+            ops.upsample_mask_row_q15(m_row.data(), small_w, ux.data(), ux2.data(), uwx.data(), w, m_q0.data());
+            for (int i = 0; i < w; ++i) m_q1[i] = static_cast<int16_t>(32767 - m_q0[i]);
+            freeze(m_q0);
+            freeze(m_q1);
+            floats("upsample_mask_q15", w, [&](auto out) {
+                for (int i = 0; i < w; ++i) out[i] = static_cast<float>(m_q0[i]) / 32767.0F;
+            });
+
+            Buffer<uint8_t> bg_up0(w * 4), bg_up1(w * 4);
+            std::fill(bg_up0.begin(), bg_up0.end(), 0xa5);
+            ops.upsample_rgb_row_u8(rgb_u8.data(), small_w, ux.data(), ux2.data(), uwx.data(), w, bg_up0.data());
+            check_image({bg_up0.data(), static_cast<size_t>(w * 4)}, w);
+            report("upsample_rgb_u8", std::span<const uint8_t>(bg_up0.data(), static_cast<size_t>(w * 4)));
+            for (int i = 0; i < w * 4; ++i) bg_up1[i] = (i % 4 == 3) ? 255 : static_cast<uint8_t>(255 - bg_up0[i]);
+            freeze(bg_up0);
+            freeze(bg_up1);
+
+            Buffer<uint8_t> out_blur(w * 4), out_rep(w * 4);
+            std::fill(out_blur.begin(), out_blur.end(), 0xa5);
+            std::fill(out_rep.begin(), out_rep.end(), 0xa5);
+            ops.composite_cached_blur_row(bgra.data() + (h - 1) * stride,
+                                          out_blur.data(),
+                                          w,
+                                          m_q0.data(),
+                                          m_q1.data(),
+                                          0.37F,
+                                          bg_up0.data(),
+                                          bg_up1.data(),
+                                          0.61F);
+            check_image({out_blur.data(), static_cast<size_t>(w * 4)}, w);
+            report("cached_blur_row", std::span<const uint8_t>(out_blur.data(), static_cast<size_t>(w * 4)));
+
+            ops.composite_cached_replace_row(
+                bgra.data() + (h - 1) * stride, bg_up0.data(), out_rep.data(), w, m_q0.data(), m_q1.data(), 0.37F);
+            check_image({out_rep.data(), static_cast<size_t>(w * 4)}, w);
+            report("cached_replace_row", std::span<const uint8_t>(out_rep.data(), static_cast<size_t>(w * 4)));
+        }
     }
 } // namespace test

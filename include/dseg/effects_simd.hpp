@@ -176,6 +176,70 @@ namespace dseg::detail {
                                  int channels,
                                  size_t plane) = nullptr;
         void (*global_avg_pool_nchw)(const float* input, float* output, int channels, size_t plane) = nullptr;
+        void (*guided_filter_coeffs)(const float* mean_i,
+                                     const float* mean_p,
+                                     const float* mean_ip,
+                                     const float* mean_ii,
+                                     float* out_a,
+                                     float* out_b,
+                                     size_t count,
+                                     float eps) = nullptr;
+        void (*guided_filter_ema)(const float* mean_a,
+                                  const float* mean_b,
+                                  const float* guide,
+                                  float* ema_mask,
+                                  size_t count,
+                                  bool has_ema,
+                                  float delta_low,
+                                  float inv_delta_span,
+                                  float beta_min) = nullptr;
+        void (*premul_blur_row)(const float* src_rgb,
+                                const float* mask_row0,
+                                const float* mask_row1,
+                                float mask_wy,
+                                int mask_w,
+                                const int* mask_x0,
+                                const int* mask_x1,
+                                const float* mask_wx,
+                                float* mask_vrow,
+                                float* dst_premul_rgba,
+                                int width,
+                                float suppress) = nullptr;
+        void (*normalize_blur_rgb)(const float* premul_rgba,
+                                   float* blurred_rgb,
+                                   size_t pixels,
+                                   float weight_min,
+                                   float inv_blend) = nullptr;
+        void (*upsample_mask_row_q15)(const float* mask_row,
+                                      int mask_w,
+                                      const int* x0,
+                                      const int* x1,
+                                      const float* wx,
+                                      int width,
+                                      int16_t* dst_q15) = nullptr;
+        void (*upsample_rgb_row_u8)(const float* rgb_row,
+                                    int bg_w,
+                                    const int* x0,
+                                    const int* x1,
+                                    const float* wx,
+                                    int width,
+                                    uint8_t* dst_rgba) = nullptr;
+        void (*composite_cached_blur_row)(const uint8_t* fg_row,
+                                          uint8_t* out_row,
+                                          int width,
+                                          const int16_t* mask_row0,
+                                          const int16_t* mask_row1,
+                                          float mask_wy,
+                                          const uint8_t* bg_row0,
+                                          const uint8_t* bg_row1,
+                                          float bg_wy) = nullptr;
+        void (*composite_cached_replace_row)(const uint8_t* fg_row,
+                                             const uint8_t* bg_row,
+                                             uint8_t* out_row,
+                                             int width,
+                                             const int16_t* mask_row0,
+                                             const int16_t* mask_row1,
+                                             float mask_wy) = nullptr;
     };
 
     // Runtime CPU detection (lock-free cached).

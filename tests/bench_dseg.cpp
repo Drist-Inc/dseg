@@ -158,15 +158,32 @@ int main(int argc, char** argv) {
         CHECK(Segmenter::resize_input(fg, w, h, stride, std::span(out).first(3 * pixels)));
         return out[i];
     });
+    std::vector<uint8_t> dst_zero_copy(static_cast<size_t>(stride) * h);
+    RgbaMutView dst_view{dst_zero_copy, w, h, stride};
+    std::vector<uint16_t> rg16f_buf(Compositor::kGuidedCoeffsRg16fElements);
     measure("Blur", 20, 0, [&](const EffectsOps&, int i) {
         auto image = comp.blur(front, mask);
         CHECK(image);
         return (*image)[4 * i];
     });
+    measure("Blur (into)", 20, 0, [&](const EffectsOps&, int i) {
+        CHECK(comp.blur_into(front, mask, dst_view));
+        return dst_zero_copy[4 * i];
+    });
     measure("Replace", 20, 0, [&](const EffectsOps&, int i) {
         auto image = comp.replace(front, mask, back);
         CHECK(image);
         return (*image)[4 * i];
+    });
+    measure("Replace (into)", 20, 0, [&](const EffectsOps&, int i) {
+        CHECK(comp.replace_into(front, mask, back, dst_view));
+        return dst_zero_copy[4 * i];
+    });
+    measure("GPU blur+RG16F(147KB)", 30, 0, [&](const EffectsOps&, int i) {
+        auto bg_view = comp.blur_background_for_gpu(front, mask);
+        CHECK(bg_view);
+        CHECK(Compositor::pack_guided_coeffs_rg16f(comp.last_guided_coeffs(), rg16f_buf));
+        return static_cast<double>(bg_view->pixels[4 * (i % bg_view->width)] + rg16f_buf[i]);
     });
 #ifdef DSEG_MODEL_FILE
     auto model_bytes = model();

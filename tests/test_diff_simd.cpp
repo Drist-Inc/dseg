@@ -1,5 +1,6 @@
 #include "kernels.hpp"
 #include <barrier>
+#include <cstring>
 #include <thread>
 
 using namespace test;
@@ -176,6 +177,82 @@ namespace {
         CHECK(seg);
         auto projected = (*seg)->process(fg, 1, 1, 4);
         CHECK(projected && std::abs((*projected)[0] - (chw[0] + .25F)) < 1.e-6F);
+
+        // Zero-copy blur_into / replace_into bit-exact parity + stride padding preservation.
+        {
+            constexpr int w = 73, h = 41, fg_stride = 4 * w + 5, dst_stride = 4 * w + 17;
+            Vec<uint8_t> src(static_cast<size_t>(fg_stride) * h);
+            Vec<uint8_t> bg(static_cast<size_t>(fg_stride) * h);
+            pattern(src, 11);
+            pattern(bg, 29);
+            Vec<float> m(pixels);
+            for (size_t i = 0; i < pixels; ++i) m[i] = float((i * 37) % 101) / 100.F;
+            RgbaView fg_view{src, w, h, fg_stride};
+            RgbaView bg_view{bg, w, h, fg_stride};
+
+            Compositor c_ref, c_into;
+            auto ref_blur = c_ref.blur(fg_view, m);
+            CHECK(ref_blur);
+            Vec<uint8_t> dst(static_cast<size_t>(dst_stride) * h, 0xA5);
+            RgbaMutView dst_view{dst, w, h, dst_stride};
+            CHECK(c_into.blur_into(fg_view, m, dst_view));
+            for (int y = 0; y < h; ++y) {
+                const uint8_t* r = ref_blur->data() + static_cast<size_t>(y) * w * 4;
+                const uint8_t* g = dst.data() + static_cast<size_t>(y) * dst_stride;
+                CHECK(std::memcmp(r, g, static_cast<size_t>(w) * 4) == 0);
+                for (int pad = w * 4; pad < dst_stride; ++pad) CHECK(g[pad] == 0xA5);
+            }
+
+            auto ref_rep = c_ref.replace(fg_view, m, bg_view);
+            CHECK(ref_rep);
+            std::ranges::fill(dst, 0x5A);
+            CHECK(c_into.replace_into(fg_view, m, bg_view, dst_view));
+            for (int y = 0; y < h; ++y) {
+                const uint8_t* r = ref_rep->data() + static_cast<size_t>(y) * w * 4;
+                const uint8_t* g = dst.data() + static_cast<size_t>(y) * dst_stride;
+                CHECK(std::memcmp(r, g, static_cast<size_t>(w) * 4) == 0);
+                for (int pad = w * 4; pad < dst_stride; ++pad) CHECK(g[pad] == 0x5A);
+            }
+
+            // Contract rejections for mismatched / undersized output views.
+            CHECK(!c_into.blur_into(fg_view, m, {dst, w - 1, h, dst_stride}));
+            CHECK(!c_into.blur_into(fg_view, m, {dst, w, h, w * 4 - 1}));
+            CHECK(!c_into.replace_into(fg_view, m, bg_view, {std::span(dst).first(16), w, h, dst_stride}));
+
+            // Guided coefficients + RG16F packing (147,456 bytes) + GPU blur background.
+            Compositor c_gpu;
+            auto coeffs = c_gpu.compute_guided_coeffs(fg_view, m, false);
+            CHECK(coeffs && coeffs->width == Segmenter::kMaskWidth && coeffs->height == Segmenter::kMaskHeight);
+            CHECK(coeffs->a.size() == pixels && coeffs->b.size() == pixels);
+            auto last = c_gpu.last_guided_coeffs();
+            CHECK(last.a.data() == coeffs->a.data() && last.b.data() == coeffs->b.data());
+
+            Vec<uint16_t> rg16f(Compositor::kGuidedCoeffsRg16fElements);
+            CHECK(Compositor::pack_guided_coeffs_rg16f(*coeffs, rg16f));
+            CHECK(!Compositor::pack_guided_coeffs_rg16f(*coeffs, std::span(rg16f).first(10)));
+
+            // Verify binary16 edge cases: 0, -0, 1.0, -2.5, subnormal, overflow clamp, NaN/Inf -> 0.
+            Vec<float> edge_a(pixels, 0.0F), edge_b(pixels, 1.0F);
+            edge_a[0] = 0.0F;
+            edge_b[0] = -0.0F;
+            edge_a[1] = 1.0F;
+            edge_b[1] = -2.5F;
+            edge_a[2] = 1e6F;
+            edge_b[2] = -1e6F;
+            edge_a[3] = std::numeric_limits<float>::quiet_NaN();
+            edge_b[3] = std::numeric_limits<float>::infinity();
+            CHECK(Compositor::pack_guided_coeffs_rg16f({edge_a, edge_b, Segmenter::kMaskWidth, Segmenter::kMaskHeight},
+                                                       rg16f));
+            CHECK(rg16f[0] == 0x0000u && rg16f[1] == 0x8000u);
+            CHECK(rg16f[2] == 0x3C00u && rg16f[3] == 0xC100u);
+            CHECK(rg16f[4] == 0x7BFFu && rg16f[5] == 0xFBFFu);
+            CHECK(rg16f[6] == 0x0000u && rg16f[7] == 0x0000u);
+
+            auto gpu_bg = c_gpu.blur_background_for_gpu(fg_view, m);
+            CHECK(gpu_bg && gpu_bg->width > 0 && gpu_bg->width <= 320 && gpu_bg->height > 0 && gpu_bg->height <= 320);
+            CHECK(gpu_bg->stride == gpu_bg->width * 4);
+            check_image(gpu_bg->pixels, gpu_bg->width * gpu_bg->height);
+        }
     }
 } // namespace
 

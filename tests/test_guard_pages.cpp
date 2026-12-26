@@ -176,6 +176,20 @@ namespace {
             CHECK(out);
             check_image(*out, w * h);
         }
+        {
+            const int dst_stride = 4 * w + 7;
+            Guard<uint8_t> dst((h - 1) * dst_stride + w * 4);
+            RgbaMutView dst_view{dst, w, h, dst_stride};
+            CHECK(comp.blur_into(frame, mask, dst_view));
+            CHECK(comp.replace_into(frame, mask, frame, dst_view));
+            auto coeffs = comp.compute_guided_coeffs(frame, mask, false);
+            CHECK(coeffs);
+            Guard<uint16_t> rg16f(Compositor::kGuidedCoeffsRg16fElements);
+            CHECK(Compositor::pack_guided_coeffs_rg16f(*coeffs, rg16f));
+            auto gpu_bg = comp.blur_background_for_gpu(frame, mask);
+            CHECK(gpu_bg);
+            check_image(gpu_bg->pixels, gpu_bg->width * gpu_bg->height);
+        }
         CHECK(!(*seg)->process(bgra, w, h, stride - 6));
         CHECK(!(*seg)->process(bgra, INT32_MAX, INT32_MAX, INT32_MAX));
         CHECK(!Segmenter::resize_input(bgra, w, h, stride, chw.subspan(1)));

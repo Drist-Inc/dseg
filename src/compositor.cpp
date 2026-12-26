@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -55,7 +56,8 @@ namespace dseg {
             }
         };
 
-        std::expected<size_t, std::string> validate(RgbaView image) {
+        template<class View>
+        std::expected<size_t, std::string> validate(View image) {
             if (image.width <= 0 || image.height <= 0 || image.stride <= 0)
                 return std::unexpected("Camera effects require positive image dimensions and stride");
             if (static_cast<size_t>(image.width) > std::numeric_limits<size_t>::max() / 4)
@@ -93,9 +95,56 @@ namespace dseg {
         inline uint8_t float_to_u8(float v) noexcept {
             return static_cast<uint8_t>(std::clamp(v, 0.0F, 255.0F) + 0.5F);
         }
+
+        // Portable IEEE-754 float32 -> binary16 (round-to-nearest-even), clamping non-finite to 0
+        // and finite extremes to +-65504 so GPU shaders never observe Inf/NaN guided coefficients.
+        inline uint16_t float_to_f16(float value) noexcept {
+            if (!std::isfinite(value))
+                return 0;
+            constexpr float kMaxF16 = 65504.0F;
+            const float clamped = std::clamp(value, -kMaxF16, kMaxF16);
+            const uint32_t bits = std::bit_cast<uint32_t>(clamped);
+            const uint32_t sign = (bits >> 16) & 0x8000u;
+            const int exp = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+            uint32_t mant = bits & 0x007FFFFFu;
+
+            if (exp < -24)
+                return static_cast<uint16_t>(sign);
+            if (exp < -14) {
+                // Subnormal binary16.
+                const uint32_t shift = static_cast<uint32_t>(-14 - exp);
+                const uint32_t full = mant | 0x00800000u;
+                const uint32_t round_bit = 1u << (shift + 12u);
+                const uint32_t sticky_mask = round_bit - 1u;
+                uint32_t sub = full >> (shift + 13u);
+                const uint32_t rem = full & ((round_bit << 1u) - 1u);
+                if (rem > round_bit || (rem == round_bit && (sub & 1u) != 0u))
+                    ++sub;
+                return static_cast<uint16_t>(sign | sub);
+            }
+
+            // Normal binary16.
+            uint32_t half_exp = static_cast<uint32_t>(exp + 15);
+            const uint32_t round_bits = mant & 0x1FFFu;
+            mant >>= 13;
+            if (round_bits > 0x1000u || (round_bits == 0x1000u && (mant & 1u) != 0u)) {
+                ++mant;
+                if (mant == 0x400u) {
+                    mant = 0;
+                    ++half_exp;
+                }
+            }
+            if (half_exp >= 31u)
+                return static_cast<uint16_t>(sign | 0x7BFFu);
+            return static_cast<uint16_t>(sign | (half_exp << 10) | mant);
+        }
     } // namespace
 
     struct Compositor::Impl {
+        std::expected<void, std::string> process_into(RgbaView foreground,
+                                                      std::span<const float> mask,
+                                                      std::optional<RgbaView> background,
+                                                      RgbaMutView dst);
         std::expected<std::span<const uint8_t>, std::string>
         process(RgbaView foreground, std::span<const float> mask, std::optional<RgbaView> background);
         void refine_mask_internal(RgbaView guide,
@@ -379,11 +428,18 @@ namespace dseg {
         run_normalized_blur(blurred.data(), refined_mask, blur_width, blur_height, ops);
     }
 
-    std::expected<std::span<const uint8_t>, std::string>
-    Compositor::Impl::process(RgbaView foreground, std::span<const float> mask, std::optional<RgbaView> background) {
+    std::expected<void, std::string> Compositor::Impl::process_into(RgbaView foreground,
+                                                                    std::span<const float> mask,
+                                                                    std::optional<RgbaView> background,
+                                                                    RgbaMutView dst) {
         const auto size = validate(foreground);
         if (!size)
             return std::unexpected(size.error());
+        const auto dst_size = validate(dst);
+        if (!dst_size)
+            return std::unexpected(dst_size.error());
+        if (dst.width != foreground.width || dst.height != foreground.height)
+            return std::unexpected("Camera effects output dimensions must match foreground dimensions");
         if (mask.size() != kMaskPixels)
             return std::unexpected("Camera effects require a 256x144 segmentation mask");
         const auto& ops = detail::get_effects_ops();
@@ -395,7 +451,6 @@ namespace dseg {
                 return std::unexpected(background_size.error());
         }
 
-        output.resize(*size);
         refine_mask_internal(foreground, mask, background.has_value(), ops);
         if (!background)
             prepare_blur(foreground, ema_mask.data(), ops);
@@ -501,8 +556,7 @@ namespace dseg {
                     const auto gp = get_guided_pair(mask_y.first, mask_y.second);
                     const auto* source_row = foreground.pixels.data() + static_cast<size_t>(y) * foreground.stride;
                     const auto* bg_row = background->pixels.data() + static_cast<size_t>(y) * background->stride;
-                    auto* target_row =
-                        output.data() + static_cast<size_t>(y) * static_cast<size_t>(foreground.width) * 4;
+                    auto* target_row = dst.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(dst.stride);
                     ops.eval_guided_mask_row_q15(
                         source_row, gp.a0, gp.a1, gp.b0, gp.b1, mask_y.weight, foreground.width, mask_up0.data());
                     ops.composite_cached_replace_row(
@@ -547,8 +601,7 @@ namespace dseg {
                     const auto gp = get_guided_pair(mask_y.first, mask_y.second);
                     const auto [b0, b1] = get_bg_pair(background_y.first, background_y.second);
                     const auto* source_row = foreground.pixels.data() + static_cast<size_t>(y) * foreground.stride;
-                    auto* target_row =
-                        output.data() + static_cast<size_t>(y) * static_cast<size_t>(foreground.width) * 4;
+                    auto* target_row = dst.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(dst.stride);
                     ops.eval_guided_mask_row_q15(
                         source_row, gp.a0, gp.a1, gp.b0, gp.b1, mask_y.weight, foreground.width, mask_up0.data());
                     ops.composite_cached_blur_row(source_row,
@@ -562,14 +615,14 @@ namespace dseg {
                                                   background_y.weight);
                 }
             }
-            return std::span<const uint8_t>(output);
+            return {};
         }
 
         for (int y = 0; y < foreground.height; ++y) {
             const auto mask_y = coordinate((y + 0.5) * kMaskH / foreground.height - 0.5, kMaskH);
             const auto background_y = coordinate(crop_y + (y + 0.5) / background_scale - 0.5, background_height);
             const auto* source_row = foreground.pixels.data() + static_cast<size_t>(y) * foreground.stride;
-            auto* target_row = output.data() + static_cast<size_t>(y) * static_cast<size_t>(foreground.width) * 4;
+            auto* target_row = dst.pixels.data() + static_cast<size_t>(y) * static_cast<size_t>(dst.stride);
             const float* mask_row0 = ema_mask.data() + static_cast<size_t>(mask_y.first) * kMaskW;
             const float* mask_row1 = ema_mask.data() + static_cast<size_t>(mask_y.second) * kMaskW;
 
@@ -599,6 +652,18 @@ namespace dseg {
                                         bg_g.data(),
                                         bg_b.data());
         }
+        return {};
+    }
+
+    std::expected<std::span<const uint8_t>, std::string>
+    Compositor::Impl::process(RgbaView foreground, std::span<const float> mask, std::optional<RgbaView> background) {
+        const auto size = validate(foreground);
+        if (!size)
+            return std::unexpected(size.error());
+        output.resize(*size);
+        const RgbaMutView dst{output, foreground.width, foreground.height, foreground.width * 4};
+        if (auto rc = process_into(foreground, mask, background, dst); !rc)
+            return std::unexpected(std::move(rc.error()));
         return std::span<const uint8_t>(output);
     }
 
@@ -678,6 +743,78 @@ namespace dseg {
 #endif
     }
 
+    std::expected<GuidedCoeffsView, std::string>
+    Compositor::compute_guided_coeffs(RgbaView guide, std::span<const float> mask, bool is_replace) {
+        const auto size = validate(guide);
+        if (!size)
+            return std::unexpected(size.error());
+        if (mask.size() != kMaskPixels)
+            return std::unexpected("Camera effects require a 256x144 segmentation mask");
+        const auto& ops = detail::get_effects_ops();
+        if (!ops.all_finite(mask.data(), mask.size()))
+            return std::unexpected("Camera effects segmentation mask contains non-finite values");
+        impl_->refine_mask_internal(guide, mask, is_replace, ops);
+        return GuidedCoeffsView{impl_->ema_a, impl_->ema_b, kMaskW, kMaskH};
+    }
+
+    GuidedCoeffsView Compositor::last_guided_coeffs() const noexcept {
+        return GuidedCoeffsView{impl_->ema_a, impl_->ema_b, kMaskW, kMaskH};
+    }
+
+    std::expected<void, std::string> Compositor::pack_guided_coeffs_rg16f(GuidedCoeffsView coeffs,
+                                                                          std::span<uint16_t> dst_rg16f) noexcept {
+        if (coeffs.width != kMaskW || coeffs.height != kMaskH || coeffs.a.size() != kMaskPixels ||
+            coeffs.b.size() != kMaskPixels) {
+            return std::unexpected("Guided filter coefficients must be 256x144");
+        }
+        if (dst_rg16f.size() < kGuidedCoeffsRg16fElements)
+            return std::unexpected("RG16F destination buffer is too small for 256x144 guided coefficients");
+        for (size_t i = 0; i < kMaskPixels; ++i) {
+            dst_rg16f[i * 2 + 0] = float_to_f16(coeffs.a[i]);
+            dst_rg16f[i * 2 + 1] = float_to_f16(coeffs.b[i]);
+        }
+        return {};
+    }
+
+    std::expected<BlurBackgroundView, std::string> Compositor::blur_background_for_gpu(RgbaView foreground,
+                                                                                       std::span<const float> mask) {
+        const auto size = validate(foreground);
+        if (!size)
+            return std::unexpected(size.error());
+        if (mask.size() != kMaskPixels)
+            return std::unexpected("Camera effects require a 256x144 segmentation mask");
+        const auto& ops = detail::get_effects_ops();
+        if (!ops.all_finite(mask.data(), mask.size()))
+            return std::unexpected("Camera effects segmentation mask contains non-finite values");
+
+#if defined(__cpp_exceptions)
+        try {
+#endif
+            impl_->refine_mask_internal(foreground, mask, false, ops);
+            impl_->prepare_blur(foreground, impl_->ema_mask.data(), ops);
+            const size_t pixels = static_cast<size_t>(impl_->blur_width) * static_cast<size_t>(impl_->blur_height);
+            impl_->small_blur_rgba.resize(pixels * 4);
+            for (size_t i = 0; i < pixels; ++i) {
+                impl_->small_blur_rgba[i * 4 + 0] = float_to_u8(impl_->blurred[i * 3 + 0]);
+                impl_->small_blur_rgba[i * 4 + 1] = float_to_u8(impl_->blurred[i * 3 + 1]);
+                impl_->small_blur_rgba[i * 4 + 2] = float_to_u8(impl_->blurred[i * 3 + 2]);
+                impl_->small_blur_rgba[i * 4 + 3] = 255;
+            }
+            return BlurBackgroundView{
+                std::span<const uint8_t>(impl_->small_blur_rgba),
+                impl_->blur_width,
+                impl_->blur_height,
+                impl_->blur_width * 4,
+            };
+#if defined(__cpp_exceptions)
+        } catch (const std::bad_alloc&) {
+            return std::unexpected("Cannot allocate camera effects blur buffers");
+        } catch (const std::length_error&) {
+            return std::unexpected("Camera effects blur image exceeds the supported buffer size");
+        }
+#endif
+    }
+
     std::expected<std::span<const uint8_t>, std::string> Compositor::blur(RgbaView foreground,
                                                                           std::span<const float> mask) {
 #if defined(__cpp_exceptions)
@@ -693,12 +830,44 @@ namespace dseg {
 #endif
     }
 
+    std::expected<void, std::string>
+    Compositor::blur_into(RgbaView foreground, std::span<const float> mask, RgbaMutView output) {
+#if defined(__cpp_exceptions)
+        try {
+#endif
+            return impl_->process_into(foreground, mask, std::nullopt, output);
+#if defined(__cpp_exceptions)
+        } catch (const std::bad_alloc&) {
+            return std::unexpected("Cannot allocate camera effects image buffers");
+        } catch (const std::length_error&) {
+            return std::unexpected("Camera effects image exceeds the supported buffer size");
+        }
+#endif
+    }
+
     std::expected<std::span<const uint8_t>, std::string>
     Compositor::replace(RgbaView foreground, std::span<const float> mask, RgbaView background) {
 #if defined(__cpp_exceptions)
         try {
 #endif
             return impl_->process(foreground, mask, background);
+#if defined(__cpp_exceptions)
+        } catch (const std::bad_alloc&) {
+            return std::unexpected("Cannot allocate camera effects image buffers");
+        } catch (const std::length_error&) {
+            return std::unexpected("Camera effects image exceeds the supported buffer size");
+        }
+#endif
+    }
+
+    std::expected<void, std::string> Compositor::replace_into(RgbaView foreground,
+                                                              std::span<const float> mask,
+                                                              RgbaView background,
+                                                              RgbaMutView output) {
+#if defined(__cpp_exceptions)
+        try {
+#endif
+            return impl_->process_into(foreground, mask, background, output);
 #if defined(__cpp_exceptions)
         } catch (const std::bad_alloc&) {
             return std::unexpected("Cannot allocate camera effects image buffers");

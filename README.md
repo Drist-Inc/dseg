@@ -105,23 +105,30 @@ use a synthetic one-layer graph and the benchmark skips inference.
 build tree for `DSEG_ENABLE_TSAN`.
 
 x86-64 uses an SSE2 baseline. CPUID and XCR0 select separately compiled
-AVX2+FMA or AVX-512F+VL implementations when the CPU and OS support them.
-ARM64 uses NEON, Emscripten uses SIMD128 and other targets use scalar kernels.
+AVX2+FMA, AVX-512F+VL or AVX-512-VNNI implementations when the CPU and OS
+support them. ARM64 uses NEON, Emscripten uses SIMD128 and other targets use
+scalar kernels. `Segmenter::Options::quantize_int8` enables opt-in INT8
+pointwise convolution on existing `.dseg` v1 models with offline weight
+quantization at load time.
 
 ### Benchmarks (1080p, single-thread CPU time)
 
-Measured on AMD Ryzen 9 7900X (Zen 4, AVX-512F+VL, Clang 21 Release,
-`portrait_pp_humansegv2_lite.dseg`, median of 3 interleaved rounds):
+Measured on AMD Ryzen 9 7900X (Zen 4, AVX-512-VNNI, Clang 21 Release,
+`portrait_pp_humansegv2_lite.dseg`, full-resolution Fast Guided Filter
+compositing, median of 3 interleaved rounds):
 
-| Workload | Baseline (SSE2) | AVX2+FMA | AVX-512F+VL | AVX-512 vs Base |
-| :--- | ---: | ---: | ---: | ---: |
-| 1x1 conv 32 to 64 | 393.6 us | 136.2 us | 86.4 us | 4.55x |
-| 3x3 depthwise | 254.5 us | 36.3 us | 35.0 us | 7.28x |
-| Replace (1080p) | 9,069.0 us | 3,042.6 us | 3,001.9 us | 3.02x |
-| Blur (1080p) | 9,765.5 us | 6,793.7 us | 6,725.5 us | 1.45x |
-| Inference (256x144) | 25,505.8 us | 6,369.6 us | 5,063.9 us | 5.04x |
-| Inference + replace | 34,651.4 us | 9,894.2 us | 8,629.3 us | 4.02x |
-| Inference + blur | 35,041.2 us | 13,602.4 us | 12,611.2 us | 2.78x |
+| Workload | Baseline (SSE2) | AVX2+FMA | AVX-512F+VL | AVX-512-VNNI | Speedup vs Base |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| 1x1 conv 32 to 64 | 228.3 us | 91.9 us | 65.6 us | 65.7 us | 3.48x |
+| 1x1 Q8 112 to 672 | 2,954.9 us | 181.9 us | 179.7 us | 40.0 us | 73.96x |
+| 3x3 depthwise | 132.1 us | 26.0 us | 26.6 us | 26.6 us | 4.97x |
+| Replace (1080p) | 10,177.1 us | 2,202.1 us | 2,263.8 us | 2,283.4 us | 4.46x |
+| Blur (1080p) | 12,782.5 us | 3,090.2 us | 2,830.8 us | 3,055.1 us | 4.52x |
+| Inference (FP32) | 14,839.4 us | 4,649.0 us | 3,998.6 us | 3,963.6 us | 3.74x |
+| Inference (INT8) | 48,747.2 us | 4,915.5 us | 4,815.7 us | 2,540.8 us | 19.19x |
+| Inference + replace (FP32) | 25,106.4 us | 7,569.2 us | 6,655.8 us | 6,769.3 us | 3.71x |
+| Inference + blur (FP32) | 45,273.3 us | 11,930.4 us | 10,777.1 us | 10,795.5 us | 4.19x |
+| Inference + blur (INT8) | 93,442.2 us | 12,853.6 us | 13,197.6 us | 8,788.1 us | 10.63x |
 
 ### Five validation layers
 

@@ -156,6 +156,26 @@ namespace dseg::detail {
                                 int pad_t,
                                 int pad_l,
                                 FusedActivation act) = nullptr;
+        void (*resize_bilinear_nchw)(const float* input,
+                                     float* output,
+                                     int channels,
+                                     int in_h,
+                                     int in_w,
+                                     int out_h,
+                                     int out_w,
+                                     const int* x0,
+                                     const int* x1,
+                                     const float* wx,
+                                     const int* y0,
+                                     const int* y1,
+                                     const float* wy) = nullptr;
+        void (*add_nchw)(const float* a, const float* b, float* out, size_t count, bool relu) = nullptr;
+        void (*mul_channel_nchw)(const float* input,
+                                 const float* scale,
+                                 float* output,
+                                 int channels,
+                                 size_t plane) = nullptr;
+        void (*global_avg_pool_nchw)(const float* input, float* output, int channels, size_t plane) = nullptr;
     };
 
     // Runtime CPU detection (lock-free cached).

@@ -111,6 +111,44 @@ namespace test {
         blend("blend_rgb", ops.composite_row_from_rgb, rgb.data(), rgb.data());
         blend("blend_rgba", ops.composite_row_from_rgba, bgra.data(), bgra.data() + (h - 1) * stride);
 
+        // Identity 1:1 RGBA replace fast path (bg_wy == 0, bg_x0[x] == x, bg_wx[x] == 0).
+        {
+            Buffer<int> id_x(w);
+            Buffer<float> id_w(w);
+            for (int i = 0; i < w; ++i) {
+                id_x[i] = i;
+                id_w[i] = 0.0F;
+            }
+            freeze(id_x);
+            freeze(id_w);
+            Buffer<uint8_t> out(w * 4);
+            std::fill(out.begin(), out.end(), 0xa5);
+            ops.composite_row_from_rgba(bgra.data() + (h - 1) * stride,
+                                        out.data(),
+                                        w,
+                                        mask.data(),
+                                        wx.data(),
+                                        0.31F,
+                                        w,
+                                        x0.data(),
+                                        x1.data(),
+                                        wx.data(),
+                                        mv.data(),
+                                        bgra.data(),
+                                        bgra.data(),
+                                        0.0F,
+                                        w,
+                                        id_x.data(),
+                                        id_x.data(),
+                                        id_w.data(),
+                                        r.data(),
+                                        g.data(),
+                                        b.data());
+            std::span<const uint8_t> image(out.data(), 4 * w);
+            check_image(image, w);
+            report("blend_rgba_id", image);
+        }
+
         Buffer<float> weights(3 * 7), bias(7), conv3(3 * 7 * 9);
         fill(weights, 1);
         fill(bias, 0.5F);
@@ -119,6 +157,12 @@ namespace test {
             const auto* add = act == FusedActivation::None ? nullptr : bias.data();
             floats("conv1x1", n * 7, [&](auto out) {
                 ops.conv1x1_nchw(input.data(), weights.data(), add, out, 3, 7, n, act);
+            });
+            Buffer<float> sp1_in(19), sp1_w(7 * 19);
+            fill(sp1_in, scale);
+            fill(sp1_w, 0.25F);
+            floats("conv1x1_sp1", 7, [&](auto out) {
+                ops.conv1x1_nchw(sp1_in.data(), sp1_w.data(), add, out, 19, 7, 1, act);
             });
             int oh = (h + 1) / 2, ow = (w + 1) / 2;
             floats("conv3x3", oh * ow * 7, [&](auto out) {
@@ -150,5 +194,48 @@ namespace test {
                     });
                 }
         }
+
+        // Bilinear NCHW resize (upsample and downsample), Add, MulChannel, GlobalAvgPool.
+        const int up_w = w * 2, up_h = h * 2;
+        Buffer<int> ux0(up_w), ux1(up_w), uy0(up_h), uy1(up_h);
+        Buffer<float> uwx(up_w), uwy(up_h);
+        auto prep_resize = [&](auto& a, auto& b, auto& t, int in_len, int out_len) {
+            const float s = static_cast<float>(in_len) / static_cast<float>(out_len);
+            for (int i = 0; i < out_len; ++i) {
+                const float src = std::clamp((static_cast<float>(i) + 0.5F) * s - 0.5F, 0.0F, static_cast<float>(in_len - 1));
+                const int f = static_cast<int>(src);
+                a[i] = f;
+                b[i] = std::min(f + 1, in_len - 1);
+                t[i] = src - static_cast<float>(f);
+            }
+            freeze(a);
+            freeze(b);
+            freeze(t);
+        };
+        prep_resize(ux0, ux1, uwx, w, up_w);
+        prep_resize(uy0, uy1, uwy, h, up_h);
+        floats("resize_bilinear_up", 3 * up_w * up_h, [&](auto out) {
+            ops.resize_bilinear_nchw(
+                input.data(), out, 3, h, w, up_h, up_w, ux0.data(), ux1.data(), uwx.data(), uy0.data(), uy1.data(), uwy.data());
+        });
+        const int dn_w = std::max(1, w / 2), dn_h = std::max(1, h / 2);
+        Buffer<int> dx0(dn_w), dx1(dn_w), dy0(dn_h), dy1(dn_h);
+        Buffer<float> dwx(dn_w), dwy(dn_h);
+        prep_resize(dx0, dx1, dwx, w, dn_w);
+        prep_resize(dy0, dy1, dwy, h, dn_h);
+        floats("resize_bilinear_dn", 3 * dn_w * dn_h, [&](auto out) {
+            ops.resize_bilinear_nchw(
+                input.data(), out, 3, h, w, dn_h, dn_w, dx0.data(), dx1.data(), dwx.data(), dy0.data(), dy1.data(), dwy.data());
+        });
+
+        Buffer<float> input2(n * 3);
+        fill(input2, scale);
+        floats("add_nchw", n * 3, [&](auto out) { ops.add_nchw(input.data(), input2.data(), out, n * 3, false); });
+        floats("add_nchw_relu", n * 3, [&](auto out) { ops.add_nchw(input.data(), input2.data(), out, n * 3, true); });
+
+        Buffer<float> ch_scale(3);
+        fill(ch_scale, 2.0F);
+        floats("mul_channel_nchw", n * 3, [&](auto out) { ops.mul_channel_nchw(input.data(), ch_scale.data(), out, 3, n); });
+        floats("global_avg_pool", 3, [&](auto out) { ops.global_avg_pool_nchw(input.data(), out, 3, n); });
     }
 } // namespace test

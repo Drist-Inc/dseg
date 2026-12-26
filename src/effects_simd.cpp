@@ -433,6 +433,75 @@ namespace dseg::detail {
             }
         }
 
+        void resize_bilinear_nchw_scalar(const float* input,
+                                         float* output,
+                                         int channels,
+                                         int in_h,
+                                         int in_w,
+                                         int out_h,
+                                         int out_w,
+                                         const int* x0,
+                                         const int* x1,
+                                         const float* wx,
+                                         const int* y0,
+                                         const int* y1,
+                                         const float* wy) {
+            const size_t in_plane = static_cast<size_t>(in_h) * static_cast<size_t>(in_w);
+            const size_t out_plane = static_cast<size_t>(out_h) * static_cast<size_t>(out_w);
+            for (int c = 0; c < channels; ++c) {
+                const float* in_c = input + static_cast<size_t>(c) * in_plane;
+                float* out_c = output + static_cast<size_t>(c) * out_plane;
+                for (int y = 0; y < out_h; ++y) {
+                    const float* r0 = in_c + static_cast<size_t>(y0[y]) * static_cast<size_t>(in_w);
+                    const float* r1 = in_c + static_cast<size_t>(y1[y]) * static_cast<size_t>(in_w);
+                    const float fwy = wy[y];
+                    float* dst = out_c + static_cast<size_t>(y) * static_cast<size_t>(out_w);
+                    for (int x = 0; x < out_w; ++x) {
+                        const int ix0 = x0[x];
+                        const int ix1 = x1[x];
+                        const float fwx = wx[x];
+                        const float top = lerp_f(r0[ix0], r0[ix1], fwx);
+                        const float bot = lerp_f(r1[ix0], r1[ix1], fwx);
+                        dst[x] = lerp_f(top, bot, fwy);
+                    }
+                }
+            }
+        }
+
+        void add_nchw_scalar(const float* a, const float* b, float* out, size_t count, bool relu) {
+            if (relu) {
+                for (size_t i = 0; i < count; ++i) {
+                    const float v = a[i] + b[i];
+                    out[i] = v > 0.0F ? v : 0.0F;
+                }
+            } else {
+                for (size_t i = 0; i < count; ++i) out[i] = a[i] + b[i];
+            }
+        }
+
+        void mul_channel_nchw_scalar(const float* input,
+                                     const float* scale,
+                                     float* output,
+                                     int channels,
+                                     size_t plane) {
+            for (int c = 0; c < channels; ++c) {
+                const float s = scale[c];
+                const float* src = input + static_cast<size_t>(c) * plane;
+                float* dst = output + static_cast<size_t>(c) * plane;
+                for (size_t i = 0; i < plane; ++i) dst[i] = src[i] * s;
+            }
+        }
+
+        void global_avg_pool_nchw_scalar(const float* input, float* output, int channels, size_t plane) {
+            const float inv = 1.0F / static_cast<float>(plane);
+            for (int c = 0; c < channels; ++c) {
+                const float* src = input + static_cast<size_t>(c) * plane;
+                float sum = 0.0F;
+                for (size_t i = 0; i < plane; ++i) sum += src[i];
+                output[c] = sum * inv;
+            }
+        }
+
         const EffectsOps kScalarOps{
             &all_finite_scalar,
             &horizontal_blur_rgb_scalar,
@@ -448,6 +517,10 @@ namespace dseg::detail {
             &conv1x1_nchw_scalar,
             &depthwise_conv_nchw_scalar,
             &conv3x3_s2_nchw_scalar,
+            &resize_bilinear_nchw_scalar,
+            &add_nchw_scalar,
+            &mul_channel_nchw_scalar,
+            &global_avg_pool_nchw_scalar,
         };
 
         // =========================================================================
@@ -1025,6 +1098,10 @@ namespace dseg::detail {
             &conv1x1_nchw_sse2,
             &depthwise_conv_nchw_sse2,
             &conv3x3_s2_nchw_scalar,
+            &resize_bilinear_nchw_scalar,
+            &add_nchw_scalar,
+            &mul_channel_nchw_scalar,
+            &global_avg_pool_nchw_scalar,
         };
 
 #elif defined(__aarch64__) || defined(_M_ARM64)
@@ -1568,6 +1645,10 @@ namespace dseg::detail {
             &conv1x1_nchw_neon,
             &depthwise_conv_nchw_neon,
             &conv3x3_s2_nchw_scalar,
+            &resize_bilinear_nchw_scalar,
+            &add_nchw_scalar,
+            &mul_channel_nchw_scalar,
+            &global_avg_pool_nchw_scalar,
         };
 
 #elif defined(__wasm_simd128__)
@@ -1829,6 +1910,10 @@ namespace dseg::detail {
             &conv1x1_nchw_wasm,
             &depthwise_conv_nchw_wasm,
             &conv3x3_s2_nchw_scalar,
+            &resize_bilinear_nchw_scalar,
+            &add_nchw_scalar,
+            &mul_channel_nchw_scalar,
+            &global_avg_pool_nchw_scalar,
         };
 
 #else

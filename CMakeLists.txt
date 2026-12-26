@@ -82,7 +82,7 @@ elseif(_arch MATCHES "^(x86_64|amd64)$" AND NOT CMAKE_OSX_ARCHITECTURES MATCHES 
             target_sources(dseg PRIVATE src/effects_simd_avx512.cpp)
             target_compile_definitions(dseg PRIVATE DSEG_HAVE_AVX512=1)
             set_source_files_properties(src/effects_simd_avx512.cpp PROPERTIES COMPILE_OPTIONS
-                "-march=x86-64;-mavx2;-mfma;-mavx512f;-mavx512vl;-mvzeroupper;-mno-avxvnni;-mno-bmi;-mno-bmi2;-mno-popcnt;-mno-lzcnt;-mno-aes;-mno-pclmul;-fno-lto")
+                "-march=x86-64;-mavx2;-mfma;-mavx512f;-mavx512vl;-mno-avx512bw;-mno-avx512dq;-mvzeroupper;-mno-avxvnni;-mno-bmi;-mno-bmi2;-mno-popcnt;-mno-lzcnt;-mno-aes;-mno-pclmul;-fno-lto")
             set(_dseg_have_avx512 TRUE)
         endif()
     endif()

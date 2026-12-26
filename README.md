@@ -108,6 +108,21 @@ x86-64 uses an SSE2 baseline. CPUID and XCR0 select separately compiled
 AVX2+FMA or AVX-512F+VL implementations when the CPU and OS support them.
 ARM64 uses NEON, Emscripten uses SIMD128 and other targets use scalar kernels.
 
+### Benchmarks (1080p, single-thread CPU time)
+
+Measured on AMD Ryzen 9 7900X (Zen 4, AVX-512F+VL, Clang 21 Release,
+`portrait_pp_humansegv2_lite.dseg`, median of 3 interleaved rounds):
+
+| Workload | Baseline (SSE2) | AVX2+FMA | AVX-512F+VL | AVX-512 vs Base |
+| :--- | ---: | ---: | ---: | ---: |
+| 1x1 conv 32 to 64 | 393.6 us | 136.2 us | 86.4 us | 4.55x |
+| 3x3 depthwise | 254.5 us | 36.3 us | 35.0 us | 7.28x |
+| Replace (1080p) | 9,069.0 us | 3,042.6 us | 3,001.9 us | 3.02x |
+| Blur (1080p) | 9,765.5 us | 6,793.7 us | 6,725.5 us | 1.45x |
+| Inference (256x144) | 25,505.8 us | 6,369.6 us | 5,063.9 us | 5.04x |
+| Inference + replace | 34,651.4 us | 9,894.2 us | 8,629.3 us | 4.02x |
+| Inference + blur | 35,041.2 us | 13,602.4 us | 12,611.2 us | 2.78x |
+
 ### Five validation layers
 
 1. Unix guard pages test both buffer ends, odd strides, vector tails,

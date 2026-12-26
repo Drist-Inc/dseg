@@ -223,69 +223,6 @@ namespace dseg {
                 }
             }
         }
-
-        void resize_bilinear_half_pixel(const float* input,
-                                        float* output,
-                                        int channels,
-                                        int in_h,
-                                        int in_w,
-                                        int out_h,
-                                        int out_w,
-                                        std::vector<int>& x0,
-                                        std::vector<int>& x1,
-                                        std::vector<float>& wx,
-                                        std::vector<int>& y0,
-                                        std::vector<int>& y1,
-                                        std::vector<float>& wy) {
-            x0.resize(static_cast<size_t>(out_w));
-            x1.resize(static_cast<size_t>(out_w));
-            wx.resize(static_cast<size_t>(out_w));
-            y0.resize(static_cast<size_t>(out_h));
-            y1.resize(static_cast<size_t>(out_h));
-            wy.resize(static_cast<size_t>(out_h));
-
-            const float sx = static_cast<float>(in_w) / static_cast<float>(out_w);
-            const float sy = static_cast<float>(in_h) / static_cast<float>(out_h);
-            for (int x = 0; x < out_w; ++x) {
-                const float src =
-                    std::clamp((static_cast<float>(x) + 0.5F) * sx - 0.5F, 0.0F, static_cast<float>(in_w - 1));
-                const int f = static_cast<int>(src);
-                x0[static_cast<size_t>(x)] = f;
-                x1[static_cast<size_t>(x)] = std::min(f + 1, in_w - 1);
-                wx[static_cast<size_t>(x)] = src - static_cast<float>(f);
-            }
-            for (int y = 0; y < out_h; ++y) {
-                const float src =
-                    std::clamp((static_cast<float>(y) + 0.5F) * sy - 0.5F, 0.0F, static_cast<float>(in_h - 1));
-                const int f = static_cast<int>(src);
-                y0[static_cast<size_t>(y)] = f;
-                y1[static_cast<size_t>(y)] = std::min(f + 1, in_h - 1);
-                wy[static_cast<size_t>(y)] = src - static_cast<float>(f);
-            }
-
-            const size_t in_plane = static_cast<size_t>(in_h) * static_cast<size_t>(in_w);
-            const size_t out_plane = static_cast<size_t>(out_h) * static_cast<size_t>(out_w);
-            for (int c = 0; c < channels; ++c) {
-                const float* in_c = input + static_cast<size_t>(c) * in_plane;
-                float* out_c = output + static_cast<size_t>(c) * out_plane;
-                for (int y = 0; y < out_h; ++y) {
-                    const float* r0 =
-                        in_c + static_cast<size_t>(y0[static_cast<size_t>(y)]) * static_cast<size_t>(in_w);
-                    const float* r1 =
-                        in_c + static_cast<size_t>(y1[static_cast<size_t>(y)]) * static_cast<size_t>(in_w);
-                    const float fwy = wy[static_cast<size_t>(y)];
-                    float* dst = out_c + static_cast<size_t>(y) * static_cast<size_t>(out_w);
-                    for (int x = 0; x < out_w; ++x) {
-                        const int ix0 = x0[static_cast<size_t>(x)];
-                        const int ix1 = x1[static_cast<size_t>(x)];
-                        const float fwx = wx[static_cast<size_t>(x)];
-                        const float top = r0[ix0] + (r0[ix1] - r0[ix0]) * fwx;
-                        const float bot = r1[ix0] + (r1[ix1] - r1[ix0]) * fwx;
-                        dst[x] = top + (bot - top) * fwy;
-                    }
-                }
-            }
-        }
     } // namespace
 
     struct Segmenter::Impl {
@@ -310,8 +247,14 @@ namespace dseg {
         std::vector<int> rz_y1;
         std::vector<float> rz_wy;
 
-        float* tensor_ptr(uint32_t tid) noexcept { return arena.data() + slot_offsets[tensors[tid].slot]; }
-        const float* tensor_ptr(uint32_t tid) const noexcept { return arena.data() + slot_offsets[tensors[tid].slot]; }
+        size_t arena_base_offset = 0;
+
+        float* tensor_ptr(uint32_t tid) noexcept {
+            return arena.data() + arena_base_offset + slot_offsets[tensors[tid].slot];
+        }
+        const float* tensor_ptr(uint32_t tid) const noexcept {
+            return arena.data() + arena_base_offset + slot_offsets[tensors[tid].slot];
+        }
 
         static std::expected<std::unique_ptr<Impl>, std::string> parse_dseg(std::span<const std::byte> data);
 
@@ -433,12 +376,7 @@ namespace dseg {
                         const float* in1 = tensor_ptr(op.in1);
                         if (td_in1.h == 1 && td_in1.w == 1 && (td_in0.h > 1 || td_in0.w > 1)) {
                             const size_t plane = static_cast<size_t>(td_in0.h) * static_cast<size_t>(td_in0.w);
-                            for (uint32_t c = 0; c < td_in0.c; ++c) {
-                                const float scale = in1[c];
-                                const float* src = in0 + static_cast<size_t>(c) * plane;
-                                float* dst = out + static_cast<size_t>(c) * plane;
-                                for (size_t i = 0; i < plane; ++i) dst[i] = src[i] * scale;
-                            }
+                            kops.mul_channel_nchw(in0, in1, out, static_cast<int>(td_in0.c), plane);
                         } else {
                             for (size_t i = 0; i < td_out.elems; ++i) out[i] = in0[i] * in1[i];
                         }
@@ -446,41 +384,54 @@ namespace dseg {
                     }
                     case OpKind::Add: {
                         const float* in1 = tensor_ptr(op.in1);
-                        if (op.fuse_act == detail::FusedActivation::Relu) {
-                            for (size_t i = 0; i < td_out.elems; ++i) {
-                                const float v = in0[i] + in1[i];
-                                out[i] = v > 0.0F ? v : 0.0F;
-                            }
-                        } else {
-                            for (size_t i = 0; i < td_out.elems; ++i) out[i] = in0[i] + in1[i];
-                        }
+                        kops.add_nchw(in0, in1, out, td_out.elems, op.fuse_act == detail::FusedActivation::Relu);
                         break;
                     }
                     case OpKind::ResizeBilinear: {
-                        resize_bilinear_half_pixel(in0,
-                                                   out,
-                                                   static_cast<int>(td_in0.c),
-                                                   static_cast<int>(td_in0.h),
-                                                   static_cast<int>(td_in0.w),
-                                                   static_cast<int>(td_out.h),
-                                                   static_cast<int>(td_out.w),
-                                                   rz_x0,
-                                                   rz_x1,
-                                                   rz_wx,
-                                                   rz_y0,
-                                                   rz_y1,
-                                                   rz_wy);
+                        rz_x0.resize(td_out.w);
+                        rz_x1.resize(td_out.w);
+                        rz_wx.resize(td_out.w);
+                        rz_y0.resize(td_out.h);
+                        rz_y1.resize(td_out.h);
+                        rz_wy.resize(td_out.h);
+                        const float sx = static_cast<float>(td_in0.w) / static_cast<float>(td_out.w);
+                        const float sy = static_cast<float>(td_in0.h) / static_cast<float>(td_out.h);
+                        for (uint32_t x = 0; x < td_out.w; ++x) {
+                            const float src = std::clamp((static_cast<float>(x) + 0.5F) * sx - 0.5F,
+                                                         0.0F,
+                                                         static_cast<float>(td_in0.w - 1));
+                            const int f = static_cast<int>(src);
+                            rz_x0[x] = f;
+                            rz_x1[x] = std::min(f + 1, static_cast<int>(td_in0.w) - 1);
+                            rz_wx[x] = src - static_cast<float>(f);
+                        }
+                        for (uint32_t y = 0; y < td_out.h; ++y) {
+                            const float src = std::clamp((static_cast<float>(y) + 0.5F) * sy - 0.5F,
+                                                         0.0F,
+                                                         static_cast<float>(td_in0.h - 1));
+                            const int f = static_cast<int>(src);
+                            rz_y0[y] = f;
+                            rz_y1[y] = std::min(f + 1, static_cast<int>(td_in0.h) - 1);
+                            rz_wy[y] = src - static_cast<float>(f);
+                        }
+                        kops.resize_bilinear_nchw(in0,
+                                                  out,
+                                                  static_cast<int>(td_in0.c),
+                                                  static_cast<int>(td_in0.h),
+                                                  static_cast<int>(td_in0.w),
+                                                  static_cast<int>(td_out.h),
+                                                  static_cast<int>(td_out.w),
+                                                  rz_x0.data(),
+                                                  rz_x1.data(),
+                                                  rz_wx.data(),
+                                                  rz_y0.data(),
+                                                  rz_y1.data(),
+                                                  rz_wy.data());
                         break;
                     }
                     case OpKind::GlobalAvgPool: {
                         const size_t plane = static_cast<size_t>(td_in0.h) * static_cast<size_t>(td_in0.w);
-                        const float inv = 1.0F / static_cast<float>(plane);
-                        for (uint32_t c = 0; c < td_in0.c; ++c) {
-                            const float* src = in0 + static_cast<size_t>(c) * plane;
-                            float sum = 0.0F;
-                            for (size_t i = 0; i < plane; ++i) sum += src[i];
-                            out[c] = sum * inv;
-                        }
+                        kops.global_avg_pool_nchw(in0, out, static_cast<int>(td_in0.c), plane);
                         break;
                     }
                     case OpKind::AvgPool: {
@@ -602,12 +553,14 @@ namespace dseg {
             return std::unexpected("Camera segmentation model output tensor shape is invalid");
 
         impl->slot_offsets.resize(num_slots);
+        size_t logical_arena = 0;
         size_t total_arena = 0;
         for (uint32_t s = 0; s < num_slots; ++s) {
-            impl->slot_offsets[s] = total_arena;
-            if (slot_sizes[s] > kMaxArenaElems - total_arena)
+            if (slot_sizes[s] > kMaxArenaElems - logical_arena)
                 return std::unexpected("Camera segmentation model arena exceeds memory limit");
-            total_arena += slot_sizes[s];
+            logical_arena += slot_sizes[s];
+            impl->slot_offsets[s] = total_arena;
+            total_arena += (slot_sizes[s] + 15u) & ~size_t{15u};
         }
 
         // Each op produces a new tensor. Reusing its slot invalidates the previous occupant.
@@ -783,7 +736,10 @@ namespace dseg {
             impl->biases[i] = v;
         }
 
-        impl->arena.assign(total_arena, 0.0F);
+        impl->arena.assign(total_arena + 16u, 0.0F);
+        const auto addr = reinterpret_cast<uintptr_t>(impl->arena.data());
+        const size_t misalign = static_cast<size_t>(addr & 63u);
+        impl->arena_base_offset = misalign == 0 ? 0u : (64u - misalign) / sizeof(float);
         return impl;
     }
 

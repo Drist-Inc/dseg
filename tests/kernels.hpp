@@ -416,6 +416,28 @@ namespace test {
                 bgra.data() + (h - 1) * stride, bg_up0.data(), out_rep.data(), w, m_q0.data(), m_q1.data(), 0.37F);
             check_image({out_rep.data(), static_cast<size_t>(w * 4)}, w);
             report("cached_replace_row", std::span<const uint8_t>(out_rep.data(), static_cast<size_t>(w * 4)));
+
+            // Full-res guided row upsampling + Q15 mask evaluation.
+            Buffer<float> ga0(w), ga1(w), gb0(w), gb1(w);
+            floats("upsample_f32_row", w, [&](auto out) {
+                ops.upsample_f32_row(m_row.data(), small_w, ux.data(), ux2.data(), uwx.data(), w, out);
+            });
+            for (int i = 0; i < w; ++i) {
+                ga0[i] = (i % 3 == 0) ? 0.0F : 0.4F;
+                ga1[i] = (i % 3 == 0) ? 0.0F : 0.6F;
+                gb0[i] = static_cast<float>(i % 7) * 0.12F;
+                gb1[i] = static_cast<float>((i + 2) % 7) * 0.12F;
+            }
+            freeze(ga0);
+            freeze(ga1);
+            freeze(gb0);
+            freeze(gb1);
+            Buffer<int16_t> gq(w);
+            ops.eval_guided_mask_row_q15(
+                bgra.data() + (h - 1) * stride, ga0.data(), ga1.data(), gb0.data(), gb1.data(), 0.37F, w, gq.data());
+            std::vector<float> gq_f(static_cast<size_t>(w));
+            for (int i = 0; i < w; ++i) gq_f[static_cast<size_t>(i)] = static_cast<float>(gq[i]) / 32767.0F;
+            report("eval_guided_mask_q15", std::span<const float>(gq_f.data(), static_cast<size_t>(w)));
         }
     }
 } // namespace test

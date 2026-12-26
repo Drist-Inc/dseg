@@ -252,6 +252,21 @@ namespace dseg::detail {
                                              const int16_t* mask_row0,
                                              const int16_t* mask_row1,
                                              float mask_wy) = nullptr;
+        void (*upsample_f32_row)(const float* src_row,
+                                 int src_w,
+                                 const int* x0,
+                                 const int* x1,
+                                 const float* wx,
+                                 int width,
+                                 float* dst) = nullptr;
+        void (*eval_guided_mask_row_q15)(const uint8_t* fg_row,
+                                         const float* a0,
+                                         const float* a1,
+                                         const float* b0,
+                                         const float* b1,
+                                         float wy,
+                                         int width,
+                                         int16_t* dst_q15) = nullptr;
     };
 
     // Helpers for INT8 Conv1x1 weight packing and L1-tiled activation scratch sizing.

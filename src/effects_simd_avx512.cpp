@@ -3203,6 +3203,82 @@ namespace dseg::detail {
             }
         }
 
+        void upsample_f32_row_avx512(const float* src_row,
+                                     int /*src_w*/,
+                                     const int* x0,
+                                     const int* x1,
+                                     const float* wx,
+                                     int width,
+                                     float* dst) {
+            int x = 0;
+            for (; x + 8 <= width; x += 8) {
+                const __m256 v0 = _mm256_set_ps(src_row[x0[x + 7]], src_row[x0[x + 6]], src_row[x0[x + 5]],
+                                                src_row[x0[x + 4]], src_row[x0[x + 3]], src_row[x0[x + 2]],
+                                                src_row[x0[x + 1]], src_row[x0[x + 0]]);
+                const __m256 v1 = _mm256_set_ps(src_row[x1[x + 7]], src_row[x1[x + 6]], src_row[x1[x + 5]],
+                                                src_row[x1[x + 4]], src_row[x1[x + 3]], src_row[x1[x + 2]],
+                                                src_row[x1[x + 1]], src_row[x1[x + 0]]);
+                const __m256 vw = _mm256_loadu_ps(wx + x);
+                _mm256_storeu_ps(dst + x, _mm256_fmadd_ps(_mm256_sub_ps(v1, v0), vw, v0));
+            }
+            for (; x < width; ++x) dst[x] = lerp_f(src_row[x0[x]], src_row[x1[x]], wx[x]);
+        }
+
+        void eval_guided_mask_row_q15_avx512(const uint8_t* fg_row,
+                                             const float* a0,
+                                             const float* a1,
+                                             const float* b0,
+                                             const float* b1,
+                                             float wy,
+                                             int width,
+                                             int16_t* dst_q15) {
+            const __m512 vwy = _mm512_set1_ps(wy);
+            const __m512 vzero = _mm512_setzero_ps();
+            const __m512 vone = _mm512_set1_ps(1.0F);
+            const __m512 vscale = _mm512_set1_ps(32767.0F);
+            const __m512 vhalf = _mm512_set1_ps(0.5F);
+            const __m512 vlr = _mm512_set1_ps(kLumaR);
+            const __m512 vlg = _mm512_set1_ps(kLumaG);
+            const __m512 vlb = _mm512_set1_ps(kLumaB);
+            const __m512i vmask8 = _mm512_set1_epi32(0xFF);
+            int x = 0;
+            for (; x + 16 <= width; x += 16) {
+                const __m512 va0 = _mm512_loadu_ps(a0 + x);
+                const __m512 va1 = _mm512_loadu_ps(a1 + x);
+                const __m512 vb0 = _mm512_loadu_ps(b0 + x);
+                const __m512 vb1 = _mm512_loadu_ps(b1 + x);
+                const __m512 a = _mm512_fmadd_ps(_mm512_sub_ps(va1, va0), vwy, va0);
+                const __m512 b = _mm512_fmadd_ps(_mm512_sub_ps(vb1, vb0), vwy, vb0);
+                __m512 alpha = b;
+                if (_mm512_cmp_ps_mask(a, vzero, _CMP_NEQ_UQ) != 0) {
+                    const __m512i fg_px = _mm512_loadu_si512(fg_row + static_cast<size_t>(x) * 4);
+                    const __m512 r = _mm512_cvtepi32_ps(_mm512_and_si512(fg_px, vmask8));
+                    const __m512 g = _mm512_cvtepi32_ps(_mm512_and_si512(_mm512_srli_epi32(fg_px, 8), vmask8));
+                    const __m512 bl = _mm512_cvtepi32_ps(_mm512_and_si512(_mm512_srli_epi32(fg_px, 16), vmask8));
+                    const __m512 luma = _mm512_fmadd_ps(bl, vlb, _mm512_fmadd_ps(g, vlg, _mm512_mul_ps(r, vlr)));
+                    alpha = _mm512_fmadd_ps(a, luma, b);
+                }
+                alpha = _mm512_min_ps(_mm512_max_ps(alpha, vzero), vone);
+                const __m512i q32 = _mm512_cvttps_epi32(_mm512_fmadd_ps(alpha, vscale, vhalf));
+                const __m256i q16 = _mm512_cvtsepi32_epi16(q32);
+                _mm256_storeu_si256(reinterpret_cast<__m256i_u*>(dst_q15 + x), q16);
+            }
+            for (; x < width; ++x) {
+                const float a = lerp_f(a0[x], a1[x], wy);
+                const float b = lerp_f(b0[x], b1[x], wy);
+                float alpha = b;
+                if (a != 0.0F) {
+                    const size_t px = static_cast<size_t>(x) * 4;
+                    const float luma = static_cast<float>(fg_row[px + 0]) * kLumaR +
+                                       static_cast<float>(fg_row[px + 1]) * kLumaG +
+                                       static_cast<float>(fg_row[px + 2]) * kLumaB;
+                    alpha = a * luma + b;
+                }
+                alpha = std::clamp(alpha, 0.0F, 1.0F);
+                dst_q15[x] = static_cast<int16_t>(static_cast<int>(alpha * 32767.0F + 0.5F));
+            }
+        }
+
         const EffectsOps kAvx512Ops{
             &all_finite_avx512,
             &horizontal_blur_rgb_avx512,
@@ -3231,6 +3307,8 @@ namespace dseg::detail {
             &upsample_rgb_row_u8_avx512,
             &composite_cached_blur_row_avx512,
             &composite_cached_replace_row_avx512,
+            &upsample_f32_row_avx512,
+            &eval_guided_mask_row_q15_avx512,
         };
     } // namespace
 

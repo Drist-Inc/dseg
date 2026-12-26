@@ -759,6 +759,40 @@ namespace dseg::detail {
             }
         }
 
+        void upsample_f32_row_scalar(const float* src_row,
+                                     int /*src_w*/,
+                                     const int* x0,
+                                     const int* x1,
+                                     const float* wx,
+                                     int width,
+                                     float* dst) {
+            for (int x = 0; x < width; ++x) dst[x] = lerp_f(src_row[x0[x]], src_row[x1[x]], wx[x]);
+        }
+
+        void eval_guided_mask_row_q15_scalar(const uint8_t* fg_row,
+                                             const float* a0,
+                                             const float* a1,
+                                             const float* b0,
+                                             const float* b1,
+                                             float wy,
+                                             int width,
+                                             int16_t* dst_q15) {
+            for (int x = 0; x < width; ++x) {
+                const float a = lerp_f(a0[x], a1[x], wy);
+                const float b = lerp_f(b0[x], b1[x], wy);
+                float alpha = b;
+                if (a != 0.0F) {
+                    const size_t px = static_cast<size_t>(x) * 4;
+                    const float luma = static_cast<float>(fg_row[px + 0]) * kLumaR +
+                                       static_cast<float>(fg_row[px + 1]) * kLumaG +
+                                       static_cast<float>(fg_row[px + 2]) * kLumaB;
+                    alpha = a * luma + b;
+                }
+                alpha = std::clamp(alpha, 0.0F, 1.0F);
+                dst_q15[x] = static_cast<int16_t>(static_cast<int>(alpha * 32767.0F + 0.5F));
+            }
+        }
+
         const EffectsOps kScalarOps{
             &all_finite_scalar,
             &horizontal_blur_rgb_scalar,
@@ -787,6 +821,8 @@ namespace dseg::detail {
             &upsample_rgb_row_u8_scalar,
             &composite_cached_blur_row_scalar,
             &composite_cached_replace_row_scalar,
+            &upsample_f32_row_scalar,
+            &eval_guided_mask_row_q15_scalar,
         };
 
         // =========================================================================
@@ -1377,6 +1413,8 @@ namespace dseg::detail {
             &upsample_rgb_row_u8_scalar,
             &composite_cached_blur_row_scalar,
             &composite_cached_replace_row_scalar,
+            &upsample_f32_row_scalar,
+            &eval_guided_mask_row_q15_scalar,
         };
 
 #elif defined(__aarch64__) || defined(_M_ARM64)
@@ -1933,6 +1971,8 @@ namespace dseg::detail {
             &upsample_rgb_row_u8_scalar,
             &composite_cached_blur_row_scalar,
             &composite_cached_replace_row_scalar,
+            &upsample_f32_row_scalar,
+            &eval_guided_mask_row_q15_scalar,
         };
 
 #elif defined(__wasm_simd128__)
@@ -2207,6 +2247,8 @@ namespace dseg::detail {
             &upsample_rgb_row_u8_scalar,
             &composite_cached_blur_row_scalar,
             &composite_cached_replace_row_scalar,
+            &upsample_f32_row_scalar,
+            &eval_guided_mask_row_q15_scalar,
         };
 
 #else

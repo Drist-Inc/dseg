@@ -3151,6 +3151,84 @@ namespace dseg::detail {
             }
         }
 
+        void upsample_f32_row_avx2(const float* src_row,
+                                   int /*src_w*/,
+                                   const int* x0,
+                                   const int* x1,
+                                   const float* wx,
+                                   int width,
+                                   float* dst) {
+            int x = 0;
+            for (; x + 8 <= width; x += 8) {
+                const __m256 v0 = _mm256_set_ps(src_row[x0[x + 7]], src_row[x0[x + 6]], src_row[x0[x + 5]],
+                                                src_row[x0[x + 4]], src_row[x0[x + 3]], src_row[x0[x + 2]],
+                                                src_row[x0[x + 1]], src_row[x0[x + 0]]);
+                const __m256 v1 = _mm256_set_ps(src_row[x1[x + 7]], src_row[x1[x + 6]], src_row[x1[x + 5]],
+                                                src_row[x1[x + 4]], src_row[x1[x + 3]], src_row[x1[x + 2]],
+                                                src_row[x1[x + 1]], src_row[x1[x + 0]]);
+                const __m256 vw = _mm256_loadu_ps(wx + x);
+                _mm256_storeu_ps(dst + x, _mm256_fmadd_ps(_mm256_sub_ps(v1, v0), vw, v0));
+            }
+            for (; x < width; ++x) dst[x] = lerp_f(src_row[x0[x]], src_row[x1[x]], wx[x]);
+        }
+
+        void eval_guided_mask_row_q15_avx2(const uint8_t* fg_row,
+                                           const float* a0,
+                                           const float* a1,
+                                           const float* b0,
+                                           const float* b1,
+                                           float wy,
+                                           int width,
+                                           int16_t* dst_q15) {
+            const __m256 vwy = _mm256_set1_ps(wy);
+            const __m256 vzero = _mm256_setzero_ps();
+            const __m256 vone = _mm256_set1_ps(1.0F);
+            const __m256 vscale = _mm256_set1_ps(32767.0F);
+            const __m256 vhalf = _mm256_set1_ps(0.5F);
+            const __m256 vlr = _mm256_set1_ps(kLumaR);
+            const __m256 vlg = _mm256_set1_ps(kLumaG);
+            const __m256 vlb = _mm256_set1_ps(kLumaB);
+            const __m256i vmask8 = _mm256_set1_epi32(0xFF);
+            int x = 0;
+            for (; x + 8 <= width; x += 8) {
+                const __m256 va0 = _mm256_loadu_ps(a0 + x);
+                const __m256 va1 = _mm256_loadu_ps(a1 + x);
+                const __m256 vb0 = _mm256_loadu_ps(b0 + x);
+                const __m256 vb1 = _mm256_loadu_ps(b1 + x);
+                const __m256 a = _mm256_fmadd_ps(_mm256_sub_ps(va1, va0), vwy, va0);
+                const __m256 b = _mm256_fmadd_ps(_mm256_sub_ps(vb1, vb0), vwy, vb0);
+                __m256 alpha = b;
+                if (_mm256_movemask_ps(_mm256_cmp_ps(a, vzero, _CMP_EQ_OQ)) != 0xFF) {
+                    const __m256i fg_px = loadu_si256_bytes(fg_row + static_cast<size_t>(x) * 4);
+                    const __m256 r = _mm256_cvtepi32_ps(_mm256_and_si256(fg_px, vmask8));
+                    const __m256 g = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(fg_px, 8), vmask8));
+                    const __m256 bl = _mm256_cvtepi32_ps(_mm256_and_si256(_mm256_srli_epi32(fg_px, 16), vmask8));
+                    const __m256 luma = _mm256_fmadd_ps(bl, vlb, _mm256_fmadd_ps(g, vlg, _mm256_mul_ps(r, vlr)));
+                    alpha = _mm256_fmadd_ps(a, luma, b);
+                }
+                alpha = _mm256_min_ps(_mm256_max_ps(alpha, vzero), vone);
+                const __m256i q32 = _mm256_cvttps_epi32(_mm256_fmadd_ps(alpha, vscale, vhalf));
+                const __m128i lo = _mm256_castsi256_si128(q32);
+                const __m128i hi = _mm256_extracti128_si256(q32, 1);
+                const __m128i q16 = _mm_packs_epi32(lo, hi);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_q15 + x), q16);
+            }
+            for (; x < width; ++x) {
+                const float a = lerp_f(a0[x], a1[x], wy);
+                const float b = lerp_f(b0[x], b1[x], wy);
+                float alpha = b;
+                if (a != 0.0F) {
+                    const size_t px = static_cast<size_t>(x) * 4;
+                    const float luma = static_cast<float>(fg_row[px + 0]) * kLumaR +
+                                       static_cast<float>(fg_row[px + 1]) * kLumaG +
+                                       static_cast<float>(fg_row[px + 2]) * kLumaB;
+                    alpha = a * luma + b;
+                }
+                alpha = std::clamp(alpha, 0.0F, 1.0F);
+                dst_q15[x] = static_cast<int16_t>(static_cast<int>(alpha * 32767.0F + 0.5F));
+            }
+        }
+
         const EffectsOps kAvx2Ops{
             &all_finite_avx2,
             &horizontal_blur_rgb_avx2,
@@ -3179,6 +3257,8 @@ namespace dseg::detail {
             &upsample_rgb_row_u8_avx2,
             &composite_cached_blur_row_avx2,
             &composite_cached_replace_row_avx2,
+            &upsample_f32_row_avx2,
+            &eval_guided_mask_row_q15_avx2,
         };
     } // namespace
 

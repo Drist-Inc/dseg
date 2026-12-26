@@ -60,7 +60,7 @@ namespace {
                 }
             }
         }
-        std::puts("27 kernels passed across 18 widths, zero, subnormal, noise and high-amplitude inputs");
+        std::puts("29 kernels passed across 18 widths, zero, subnormal, noise and high-amplitude inputs");
     }
 
     Results inference(std::span<const std::byte> bytes, int frames, Segmenter::Options opts = {}) {

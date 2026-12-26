@@ -135,6 +135,8 @@ namespace dseg {
         std::array<float, kMaskPixels> gf_mean_b{};
         std::array<float, kMaskW> gf_col_sum{};
         std::array<float, kMaskPixels> ema_mask{};
+        std::array<float, kMaskPixels> ema_a{};
+        std::array<float, kMaskPixels> ema_b{};
 
         std::array<float, kMaskW> mask_vrow{};
         std::vector<float> bg_r;
@@ -142,6 +144,10 @@ namespace dseg {
         std::vector<float> bg_b;
         std::vector<int16_t> mask_up0;
         std::vector<int16_t> mask_up1;
+        std::vector<float> a_up0;
+        std::vector<float> a_up1;
+        std::vector<float> b_up0;
+        std::vector<float> b_up1;
         std::vector<uint8_t> bg_up0;
         std::vector<uint8_t> bg_up1;
 
@@ -263,6 +269,19 @@ namespace dseg {
         }
 
         constexpr float kInvSpan = 1.0F / kEmaDeltaSpan;
+        if (!has_ema) {
+            ema_a = gf_mean_a;
+            ema_b = gf_mean_b;
+        } else {
+            for (size_t i = 0; i < kMaskPixels; ++i) {
+                const float cur = std::clamp(gf_mean_a[i] * guide_luma[i] + gf_mean_b[i], 0.0F, 1.0F);
+                const float delta = std::abs(cur - ema_mask[i]);
+                const float t = std::clamp((delta - kEmaDeltaLow) * kInvSpan, 0.0F, 1.0F);
+                const float beta = kEmaBetaMin + (1.0F - kEmaBetaMin) * t * t;
+                ema_a[i] = beta >= 1.0F ? gf_mean_a[i] : ema_a[i] + beta * (gf_mean_a[i] - ema_a[i]);
+                ema_b[i] = beta >= 1.0F ? gf_mean_b[i] : ema_b[i] + beta * (gf_mean_b[i] - ema_b[i]);
+            }
+        }
         ops.guided_filter_ema(gf_mean_a.data(),
                               gf_mean_b.data(),
                               guide_luma.data(),
@@ -399,6 +418,10 @@ namespace dseg {
             mask_up1.resize(static_cast<size_t>(foreground.width));
             bg_up0.resize(static_cast<size_t>(foreground.width) * kRgbaChannels);
             bg_up1.resize(static_cast<size_t>(foreground.width) * kRgbaChannels);
+            a_up0.resize(static_cast<size_t>(foreground.width));
+            a_up1.resize(static_cast<size_t>(foreground.width));
+            b_up0.resize(static_cast<size_t>(foreground.width));
+            b_up1.resize(static_cast<size_t>(foreground.width));
             for (int x = 0; x < foreground.width; ++x) {
                 const auto mc = coordinate((x + 0.5) * kMaskW / foreground.width - 0.5, kMaskW);
                 mask_columns.first[static_cast<size_t>(x)] = mc.first;
@@ -421,46 +444,69 @@ namespace dseg {
         if (!background || is_identity_replace) {
             int cached_my0 = -1, cached_my1 = -1;
             int cached_by0 = -1, cached_by1 = -1;
-            auto get_mask_pair = [&](int r0, int r1) -> std::pair<const int16_t*, const int16_t*> {
+            struct GuidedPair {
+                const float* a0;
+                const float* a1;
+                const float* b0;
+                const float* b1;
+            };
+            auto get_guided_pair = [&](int r0, int r1) -> GuidedPair {
                 if (r0 == cached_my1 && r0 != cached_my0) {
-                    std::swap(mask_up0, mask_up1);
+                    std::swap(a_up0, a_up1);
+                    std::swap(b_up0, b_up1);
                     std::swap(cached_my0, cached_my1);
                 }
                 if (cached_my0 != r0) {
-                    ops.upsample_mask_row_q15(ema_mask.data() + static_cast<size_t>(r0) * kMaskW,
-                                              kMaskW,
-                                              mask_columns.first.data(),
-                                              mask_columns.second.data(),
-                                              mask_columns.weight.data(),
-                                              foreground.width,
-                                              mask_up0.data());
+                    ops.upsample_f32_row(ema_a.data() + static_cast<size_t>(r0) * kMaskW,
+                                         kMaskW,
+                                         mask_columns.first.data(),
+                                         mask_columns.second.data(),
+                                         mask_columns.weight.data(),
+                                         foreground.width,
+                                         a_up0.data());
+                    ops.upsample_f32_row(ema_b.data() + static_cast<size_t>(r0) * kMaskW,
+                                         kMaskW,
+                                         mask_columns.first.data(),
+                                         mask_columns.second.data(),
+                                         mask_columns.weight.data(),
+                                         foreground.width,
+                                         b_up0.data());
                     cached_my0 = r0;
                 }
                 if (r1 == r0)
-                    return {mask_up0.data(), mask_up0.data()};
+                    return {a_up0.data(), a_up0.data(), b_up0.data(), b_up0.data()};
                 if (cached_my1 != r1) {
-                    ops.upsample_mask_row_q15(ema_mask.data() + static_cast<size_t>(r1) * kMaskW,
-                                              kMaskW,
-                                              mask_columns.first.data(),
-                                              mask_columns.second.data(),
-                                              mask_columns.weight.data(),
-                                              foreground.width,
-                                              mask_up1.data());
+                    ops.upsample_f32_row(ema_a.data() + static_cast<size_t>(r1) * kMaskW,
+                                         kMaskW,
+                                         mask_columns.first.data(),
+                                         mask_columns.second.data(),
+                                         mask_columns.weight.data(),
+                                         foreground.width,
+                                         a_up1.data());
+                    ops.upsample_f32_row(ema_b.data() + static_cast<size_t>(r1) * kMaskW,
+                                         kMaskW,
+                                         mask_columns.first.data(),
+                                         mask_columns.second.data(),
+                                         mask_columns.weight.data(),
+                                         foreground.width,
+                                         b_up1.data());
                     cached_my1 = r1;
                 }
-                return {mask_up0.data(), mask_up1.data()};
+                return {a_up0.data(), a_up1.data(), b_up0.data(), b_up1.data()};
             };
 
             if (is_identity_replace) {
                 for (int y = 0; y < foreground.height; ++y) {
                     const auto mask_y = coordinate((y + 0.5) * kMaskH / foreground.height - 0.5, kMaskH);
-                    const auto [m0, m1] = get_mask_pair(mask_y.first, mask_y.second);
+                    const auto gp = get_guided_pair(mask_y.first, mask_y.second);
                     const auto* source_row = foreground.pixels.data() + static_cast<size_t>(y) * foreground.stride;
                     const auto* bg_row = background->pixels.data() + static_cast<size_t>(y) * background->stride;
                     auto* target_row =
                         output.data() + static_cast<size_t>(y) * static_cast<size_t>(foreground.width) * 4;
+                    ops.eval_guided_mask_row_q15(
+                        source_row, gp.a0, gp.a1, gp.b0, gp.b1, mask_y.weight, foreground.width, mask_up0.data());
                     ops.composite_cached_replace_row(
-                        source_row, bg_row, target_row, foreground.width, m0, m1, mask_y.weight);
+                        source_row, bg_row, target_row, foreground.width, mask_up0.data(), mask_up0.data(), 0.0F);
                 }
             } else {
                 const size_t blur_row_floats = static_cast<size_t>(blur_width) * kRgbChannels;
@@ -498,13 +544,22 @@ namespace dseg {
                     const auto mask_y = coordinate((y + 0.5) * kMaskH / foreground.height - 0.5, kMaskH);
                     const auto background_y =
                         coordinate(crop_y + (y + 0.5) / background_scale - 0.5, background_height);
-                    const auto [m0, m1] = get_mask_pair(mask_y.first, mask_y.second);
+                    const auto gp = get_guided_pair(mask_y.first, mask_y.second);
                     const auto [b0, b1] = get_bg_pair(background_y.first, background_y.second);
                     const auto* source_row = foreground.pixels.data() + static_cast<size_t>(y) * foreground.stride;
                     auto* target_row =
                         output.data() + static_cast<size_t>(y) * static_cast<size_t>(foreground.width) * 4;
-                    ops.composite_cached_blur_row(
-                        source_row, target_row, foreground.width, m0, m1, mask_y.weight, b0, b1, background_y.weight);
+                    ops.eval_guided_mask_row_q15(
+                        source_row, gp.a0, gp.a1, gp.b0, gp.b1, mask_y.weight, foreground.width, mask_up0.data());
+                    ops.composite_cached_blur_row(source_row,
+                                                  target_row,
+                                                  foreground.width,
+                                                  mask_up0.data(),
+                                                  mask_up0.data(),
+                                                  0.0F,
+                                                  b0,
+                                                  b1,
+                                                  background_y.weight);
                 }
             }
             return std::span<const uint8_t>(output);

@@ -400,7 +400,7 @@ namespace dseg::detail {
                     const float ws = weight_scales[oc];
                     const float eff_scale = x_scale * ws;
                     const float eff_bias =
-                        (bias ? bias[oc] : 0.0F) + x_min * ws * static_cast<float>(weight_col_sums[oc]);
+                        std::fma(x_min * ws, static_cast<float>(weight_col_sums[oc]), bias ? bias[oc] : 0.0F);
                     float* out_row = output + static_cast<size_t>(oc) * s_count + s0;
                     const bool in_blk8 = oc < oc_blk_end;
                     const int oc_blk = oc & ~7;
@@ -411,18 +411,22 @@ namespace dseg::detail {
                     const size_t w_step = in_blk8 ? 32u : 4u;
 
                     for (size_t s = 0; s < s_len; ++s) {
-                        int32_t acc = 0;
-                        const int8_t* w_ptr = w_base;
+                        // Match the wrapping int32 SIMD accumulator even for very wide layers.
+                        uint32_t acc = 0;
                         for (size_t ic4 = 0; ic4 < cin4; ++ic4) {
+                            const int8_t* w_ptr = w_base + ic4 * w_step;
                             const uint8_t* x_ptr = q_scratch + (ic4 * s_len + s) * 4u;
                             acc += static_cast<int32_t>(x_ptr[0]) * static_cast<int32_t>(w_ptr[0]) +
                                    static_cast<int32_t>(x_ptr[1]) * static_cast<int32_t>(w_ptr[1]) +
                                    static_cast<int32_t>(x_ptr[2]) * static_cast<int32_t>(w_ptr[2]) +
                                    static_cast<int32_t>(x_ptr[3]) * static_cast<int32_t>(w_ptr[3]);
-                            w_ptr += w_step;
                         }
-                        const float val = static_cast<float>(acc) * eff_scale + eff_bias;
-                        out_row[s] = apply_activation_scalar(val, act);
+                        // Match the fused rounding of the SIMD Q8 epilogue.
+                        const float dot = static_cast<float>(static_cast<int32_t>(acc));
+                        const float val = std::fma(dot, eff_scale, eff_bias);
+                        out_row[s] = act == FusedActivation::HardSwish
+                                         ? val * std::clamp(std::fma(val, kInvSix, 0.5F), 0.0F, 1.0F)
+                                         : apply_activation_scalar(val, act);
                     }
                 }
             }

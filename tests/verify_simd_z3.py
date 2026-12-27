@@ -372,6 +372,29 @@ def segmenter_slot_liveness_and_arena():
     )
 
 
+def q8_dot():
+    # XOR sets the sign bit for inputs below 128. PABSB returns an unsigned magnitude.
+    x = z.BitVec("q8_x", 8)
+    centered = x ^ 128
+    mag = z.If(centered < 0, -centered, centered)
+    prove("Q8 centered magnitude", z.ZeroExt(1, x) - 128,
+          z.If(centered < 0, -z.ZeroExt(1, mag), z.ZeroExt(1, mag)),
+          z.If(centered < 0, -z.SignExt(1, mag), z.SignExt(1, mag)))
+
+    # Each maddubs pair is widened by maddwd with ones. Restoring 128 times
+    # the weight sum commutes with adding the pairs in int32.
+    xs = z.Ints("x0 x1")
+    ws = z.Ints("w0 w1")
+    bounds = [z.And(0 <= v, v <= 255) for v in xs] + [z.And(-127 <= w, w <= 127) for w in ws]
+
+    def sat16(v):
+        return z.If(v < -32768, -32768, z.If(v > 32767, 32767, v))
+
+    ref = sum(v * w for v, w in zip(xs, ws))
+    pair = sum(z.Abs(v - 128) * z.If(v < 128, -w, z.If(v == 128, 0, w)) for v, w in zip(xs, ws))
+    prove("Q8 AVX2 pair vs VNNI", ref, sat16(pair) + 128 * sum(ws), sat16(ref), *bounds)
+
+
 def rtcd_ud_freedom():
     # Formal SMT proof of x86_64 RTCD #UD-freedom for detect_avx2_fma(), detect_avx512(),
     # detect_avx512_vnni(), and active_simd_backend() in src/effects_simd.cpp over
@@ -411,16 +434,16 @@ def rtcd_ud_freedom():
     )
     hw_avx512_vnni = z.And(hw_avx512, bit(c7_ecx, 11))
 
-    # SimdBackend enum: 0=Auto, 1=Scalar, 2=Baseline, 3=Avx2, 4=Avx512, 5=Avx512Vnni
-    def model_ud_free(*, check_osxsave=True, check_xcr0_avx=True,
+    # Encode SimdBackend + 1: 0=Auto, 1=Scalar, 2=Baseline, 3=Avx2, 4=Avx512, 5=Avx512Vnni
+    def model_ud_free(*, check_osxsave=True, check_xcr0_avx=True, check_avx2=True, check_fma=True,
                       check_xcr0_avx512=True, check_vl=True, check_vnni=True):
         det_avx2 = z.And(
             z.UGE(max_leaf, 7),
             bit(c1_ecx, 27) if check_osxsave else z.BoolVal(True),
             bit(c1_ecx, 28),
-            bit(c1_ecx, 12),
+            bit(c1_ecx, 12) if check_fma else z.BoolVal(True),
             mask_all(xcr0, 0x06) if check_xcr0_avx else z.BoolVal(True),
-            bit(c7_ebx, 5),
+            bit(c7_ebx, 5) if check_avx2 else z.BoolVal(True),
         )
         det_avx512 = z.And(
             det_avx2,
@@ -451,13 +474,18 @@ def rtcd_ud_freedom():
             ),
         )
         return z.And(
-            z.Implies(dispatched == 3, hw_avx2_fma),
+            # Both non-VNNI SIMD tables use the AVX2 Q8 entry.
+            z.Implies(z.Or(dispatched == 3, dispatched == 4), hw_avx2_fma),
             z.Implies(dispatched == 4, hw_avx512),
             z.Implies(dispatched == 5, hw_avx512_vnni),
         )
 
     valid_override = z.ULE(override, 5)
     actual = model_ud_free()
+    prove("RTCD #UD-freedom (mutant: drop AVX2)", z.BoolVal(True), actual,
+          model_ud_free(check_avx2=False), valid_override)
+    prove("RTCD #UD-freedom (mutant: drop FMA)", z.BoolVal(True), actual,
+          model_ud_free(check_fma=False), valid_override)
     prove("RTCD #UD-freedom (mutant: drop OSXSAVE)", z.BoolVal(True), actual,
           model_ud_free(check_osxsave=False), valid_override)
     prove("RTCD #UD-freedom (mutant: drop XCR0 0x06)", z.BoolVal(True), actual,
@@ -508,7 +536,8 @@ def compute_khash(archive: str, objdump: str) -> str:
             h.update(Path(archive).read_bytes())
     else:
         src_dir = Path(__file__).resolve().parent.parent / "src"
-        for name in ("effects_simd.cpp", "effects_simd_common.hpp", "compositor.cpp", "segmenter.cpp"):
+        for name in ("effects_simd.cpp", "effects_simd_common.hpp", "effects_simd_avx2.cpp",
+                     "effects_simd_avx512.cpp", "effects_simd_avx512_vnni.cpp", "compositor.cpp", "segmenter.cpp"):
             p = src_dir / name
             if p.is_file():
                 h.update(f"{name}:".encode())
@@ -568,6 +597,7 @@ def main():
     rgba_validate_overflow()
     coordinate_bounds()
     segmenter_slot_liveness_and_arena()
+    q8_dot()
     rtcd_ud_freedom()
 
     if cache_path and khash:

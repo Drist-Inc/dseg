@@ -265,6 +265,8 @@ def classify_x86(raw_bytes, mnemonic: str, operands: str, prefix: str = ""):
         "avx2": bool(is_vex and YMM_RE.search(ops) and mn.startswith(
             ("vpand", "vpor", "vpsrl", "vpsll", "vpcmpeq", "vpbroadcast", "vpermpd", "vpermq", "vpmovzx"))),
         "fma": is_fma,
+        "vpmaddubsw": is_vex and mn == "vpmaddubsw" and bool(YMM_RE.search(ops)),
+        "vpmaddwd": is_vex and mn == "vpmaddwd" and bool(YMM_RE.search(ops)),
         "vnni_vex": is_vnni_vex,
         "vnni_evex": is_vnni_evex,
         "avx512": is_evex,
@@ -410,6 +412,10 @@ def run_self_test() -> int:
          {"avx2": True, "avx512": False, "avx512bw": False, "avx512dq": False}),
         ("avx2_vpshufb_vex", [0xc4, 0xe2, 0x7d, 0x00, 0xc1], "vpshufb", "%ymm1,%ymm0,%ymm0", "",
          {"avx": True, "avx512": False, "avx512bw": False, "avx512dq": False}),
+        ("avx2_maddubs", [0xc4, 0xe2, 0x7d, 0x04, 0xc1], "vpmaddubsw", "%ymm1,%ymm0,%ymm0", "",
+         {"vpmaddubsw": True, "avx512": False, "avx512bw": False}),
+        ("avx2_madd", [0xc5, 0xfd, 0xf5, 0xc1], "vpmaddwd", "%ymm1,%ymm0,%ymm0", "",
+         {"vpmaddwd": True, "avx512": False, "avx512bw": False}),
         ("prefix_evex", [0x67, 0x62, 0xf1, 0x7c, 0x28, 0x10, 0x00], "vmovups", "(%eax),%ymm0", "",
          {"avx512": True, "avx2": False, "avx512bw": False, "avx512dq": False}),
         ("avx512f_vfmadd231ps", [0x62, 0xf2, 0x7d, 0x48, 0xb8, 0xc1], "vfmadd231ps", "%zmm1,%zmm0,%zmm0", "",
@@ -539,7 +545,7 @@ def check(args):
     avx512 = "effects_simd_avx512.cpp.o"
     avx512_vnni = "effects_simd_avx512_vnni.cpp.o"
     if not arm:
-        required[avx] = ("get_avx2_ops",)
+        required[avx] = ("get_avx2_ops", "conv1x1_q8_nchw_avx2")
         if args.expect_avx512:
             required[avx512] = ("get_avx512_ops",)
         if args.expect_avx512_vnni:
@@ -596,7 +602,7 @@ def check(args):
                 need += ["avx512", "fma", "vzeroupper"]
                 forbidden += ["avx512bw", "avx512dq", "vnni_evex", "legacy_sse"]
             elif obj == avx:
-                need += ["avx2", "fma", "vzeroupper"]
+                need += ["avx2", "fma", "vzeroupper", "vpmaddubsw", "vpmaddwd"]
                 forbidden += ["avx512", "avx512bw", "avx512dq", "vnni_evex", "legacy_sse"]
             else:
                 forbidden += [

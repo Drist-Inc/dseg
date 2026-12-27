@@ -57,8 +57,8 @@ namespace dseg::detail {
                 for (int j = 0; j < 8; ++j) {
                     const float ws = weight_scales[oc + j];
                     vscale[j] = _mm512_set1_ps(x_scale * ws);
-                    vbias[j] = _mm512_set1_ps((bias ? bias[oc + j] : 0.0F) +
-                                              x_min * ws * static_cast<float>(weight_col_sums[oc + j]));
+                    vbias[j] = _mm512_set1_ps(
+                        std::fma(x_min * ws, static_cast<float>(weight_col_sums[oc + j]), bias ? bias[oc + j] : 0.0F));
                     out_ptrs[j] = output + static_cast<size_t>(oc + j) * s_count + s0;
                 }
 
@@ -133,8 +133,8 @@ namespace dseg::detail {
                 const int8_t* w_row = weights_packed + static_cast<size_t>(oc) * cin_pad;
                 const float ws = weight_scales[oc];
                 const __m512 vscale = _mm512_set1_ps(x_scale * ws);
-                const __m512 vbias =
-                    _mm512_set1_ps((bias ? bias[oc] : 0.0F) + x_min * ws * static_cast<float>(weight_col_sums[oc]));
+                const __m512 vbias = _mm512_set1_ps(
+                    std::fma(x_min * ws, static_cast<float>(weight_col_sums[oc]), bias ? bias[oc] : 0.0F));
                 float* out_ptr = output + static_cast<size_t>(oc) * s_count + s0;
 
                 for (size_t b = 0; b < n_blk32; ++b) {
@@ -193,8 +193,8 @@ namespace dseg::detail {
             auto store_16 = [&](int oc, __m512i a0) noexcept {
                 const float ws = weight_scales[oc];
                 const __m512 vscale = _mm512_set1_ps(x_scale * ws);
-                const __m512 vbias =
-                    _mm512_set1_ps((bias ? bias[oc] : 0.0F) + x_min * ws * static_cast<float>(weight_col_sums[oc]));
+                const __m512 vbias = _mm512_set1_ps(
+                    std::fma(x_min * ws, static_cast<float>(weight_col_sums[oc]), bias ? bias[oc] : 0.0F));
                 const __m512 val = apply_act_avx512(_mm512_fmadd_ps(_mm512_cvtepi32_ps(a0), vscale, vbias), act);
                 float* dst = output + static_cast<size_t>(oc) * s_count + s_abs;
                 if (store_mask == 0xFFFFu)

@@ -58,12 +58,20 @@ int main() {
     CHECK(&get_effects_ops() == &get_scalar_ops());
     set_simd_backend_override(SimdBackend::Baseline);
     CHECK(&get_effects_ops() == &get_baseline_ops());
+    const auto scalar_q8 = get_scalar_ops().conv1x1_q8_nchw;
+    CHECK(scalar_q8 && get_effects_ops().conv1x1_q8_nchw == scalar_q8);
     set_simd_backend_override(SimdBackend::Avx2);
     CHECK(active_simd_backend() == (avx ? SimdBackend::Avx2 : SimdBackend::Baseline));
+    const auto avx2_q8 = get_effects_ops().conv1x1_q8_nchw;
+    CHECK(avx2_q8 && (avx2_q8 != scalar_q8) == avx);
     set_simd_backend_override(SimdBackend::Avx512);
     CHECK(active_simd_backend() == (avx512 ? SimdBackend::Avx512 : (avx ? SimdBackend::Avx2 : SimdBackend::Baseline)));
+    CHECK(get_effects_ops().conv1x1_q8_nchw == avx2_q8);
     set_simd_backend_override(SimdBackend::Avx512Vnni);
     CHECK(active_simd_backend() == automatic && &get_effects_ops() == tables[0]);
+    const auto auto_q8 = tables[0]->conv1x1_q8_nchw;
+    CHECK(auto_q8 && (auto_q8 != avx2_q8) == avx512_vnni);
+    CHECK((auto_q8 != scalar_q8) == avx);
     set_simd_backend_override(SimdBackend::Auto);
     CHECK(&get_effects_ops() == tables[0]);
     for (size_t i = 0; i < workers.size(); ++i) {

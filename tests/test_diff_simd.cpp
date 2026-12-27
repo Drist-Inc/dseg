@@ -52,6 +52,10 @@ namespace {
                             ref.emplace_back(output.begin(), output.end());
                         else {
                             CHECK(index < ref.size());
+                            if (std::strcmp(name, "conv1x1_q8") == 0) {
+                                CHECK(ref[index].size() == output.size());
+                                CHECK(std::memcmp(ref[index].data(), output.data(), output.size_bytes()) == 0);
+                            }
                             constexpr bool bytes = sizeof(output[0]) == 1;
                             compare(name, ref[index], output, bytes ? 1.F : 6.e-5F, bytes ? 0.F : 3.e-6F);
                         }
@@ -62,6 +66,38 @@ namespace {
             }
         }
         std::puts("29 kernels passed across 18 widths, zero, subnormal, noise and high-amplitude inputs");
+    }
+
+    void q8_extremes(int cin, int cout, int spatial) {
+        Vec<float> input(cin * spatial), weights(cout * cin), scales(cout), output(cout * spatial);
+        for (int i = 0; i < cin; ++i)
+            for (int s = 0; s < spatial; ++s) input[i * spatial + s] = s == spatial - 1 ? 255 : s;
+        for (int oc = 0; oc < cout; ++oc) std::fill_n(weights.data() + oc * cin, cin, oc % 2 ? -127.0F : 127.0F);
+        Vec<int8_t> packed(conv1x1_q8_packed_weight_bytes(cin, cout));
+        Vec<int32_t> sums(cout);
+        Vec<uint8_t> scratch(conv1x1_q8_scratch_bytes(cin, spatial));
+        pack_conv1x1_weights_q8(weights.data(), cin, cout, packed.data(), scales.data(), sums.data());
+        for (auto backend : backends()) {
+            set_simd_backend_override(backend);
+            std::ranges::fill(output, nan_value);
+            get_effects_ops().conv1x1_q8_nchw(input.data(),
+                                              packed.data(),
+                                              scales.data(),
+                                              sums.data(),
+                                              nullptr,
+                                              scratch.data(),
+                                              output.data(),
+                                              cin,
+                                              cout,
+                                              spatial,
+                                              FusedActivation::None);
+            for (int oc = 0; oc < cout; ++oc) {
+                for (int s = 0; s < spatial; ++s) {
+                    const auto dot = static_cast<int64_t>(input[s] * weights[oc * cin]) * cin;
+                    CHECK(output[oc * spatial + s] == static_cast<float>(static_cast<int32_t>(dot)));
+                }
+            }
+        }
     }
 
     Results inference(std::span<const std::byte> bytes, int frames, Segmenter::Options opts = {}) {
@@ -277,6 +313,8 @@ namespace {
 } // namespace
 
 int main() {
+    q8_extremes(19, 11, 257); // All u8 values, both saturation directions and all three tails.
+    q8_extremes(67000, 2, 2); // Wrap the int32 accumulator in both directions.
     differential_kernels();
     auto bytes = model();
     Results reference, reference_q8, reference_q8_avx512, filtered;

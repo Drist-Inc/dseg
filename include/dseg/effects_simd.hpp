@@ -13,6 +13,7 @@ namespace dseg::detail {
         Avx2 = 2,       // x86_64 AVX2 + FMA
         Avx512 = 3,     // x86_64 AVX-512F + AVX-512VL + AVX2 + FMA
         Avx512Vnni = 4, // x86_64 AVX-512F + AVX-512VL + AVX-512VNNI + AVX2 + FMA
+        DotProd = 5,    // ARM64 NEON + FEAT_DotProd
     };
 
     enum class FusedActivation : uint8_t
@@ -305,6 +306,7 @@ namespace dseg::detail {
                                  int32_t* weight_col_sums) noexcept;
 
     // Runtime CPU detection (lock-free cached).
+    bool cpu_supports_dotprod() noexcept;
     bool cpu_supports_avx2_fma() noexcept;
     bool cpu_supports_avx512() noexcept;
     bool cpu_supports_avx512_vnni() noexcept;

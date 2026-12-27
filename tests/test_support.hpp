@@ -31,6 +31,8 @@ namespace test {
 
     inline auto backends() {
         std::vector result{SimdBackend::Baseline, SimdBackend::Scalar};
+        if (cpu_supports_dotprod())
+            result.push_back(SimdBackend::DotProd);
         if (cpu_supports_avx2_fma())
             result.push_back(SimdBackend::Avx2);
         if (cpu_supports_avx512())

@@ -3,7 +3,25 @@
 #include <algorithm>
 #include <cstddef>
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include "dseg/effects_simd.hpp"
+#include <arm_neon.h>
+#endif
+
 namespace dseg::detail {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    static inline float32x4_t apply_act_neon(float32x4_t v, FusedActivation act) noexcept {
+        if (act == FusedActivation::Relu)
+            return vmaxnmq_f32(v, vdupq_n_f32(0.0F));
+        if (act == FusedActivation::HardSwish) {
+            const float32x4_t hs =
+                vminq_f32(vmaxq_f32(vfmaq_f32(vdupq_n_f32(0.5F), v, vdupq_n_f32(1.0F / 6.0F)), vdupq_n_f32(0.0F)),
+                          vdupq_n_f32(1.0F));
+            return vmulq_f32(v, hs);
+        }
+        return v;
+    }
+#endif
 
     template<typename IsaTag, size_t Channels>
     void horizontal_blur_impl(const float* input, float* output, int width, int height, int radius) {

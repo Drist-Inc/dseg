@@ -106,8 +106,11 @@ build tree for `DSEG_ENABLE_TSAN`.
 
 x86-64 uses an SSE2 baseline. CPUID and XCR0 select separately compiled
 AVX2+FMA, AVX-512F+VL or AVX-512-VNNI implementations when the CPU and OS
-support them. ARM64 uses NEON, Emscripten uses SIMD128 and other targets use
-scalar kernels. `Segmenter::Options::quantize_int8` enables opt-in INT8
+support them. ARM64 uses NEON for the guided mask and cached blur and
+replacement rows. On Apple and Linux (including Android), ARM64 builds
+select a separately compiled SDOT kernel for INT8 pointwise convolution
+when the compiler and CPU support DotProd. Emscripten uses SIMD128 and
+other targets use scalar kernels. `Segmenter::Options::quantize_int8` enables opt-in INT8
 pointwise convolution on existing `.dseg` v1 models with offline weight
 quantization at load time.
 
@@ -142,10 +145,11 @@ compositing, median of 3 interleaved rounds):
 3. On supported Unix hosts Python and objdump inspect uninstrumented archive
    members. The x86 check decodes VEX and EVEX prefixes, checks dispatch
    symbols and ISA boundaries, and reports normalized assembly SHA-256
-   signatures. The ARM64 check looks for NEON instructions.
+   signatures. The ARM64 check requires NEON, confines SDOT and UDOT to
+   the optional DotProd object and rejects I8MM instructions.
 4. RTCD tests synchronize four cold starts and check Linux x86-64 CPU flags.
    The 1080p benchmark uses process CPU time and three interleaved rounds.
-   The explicit speed gate requires 1.35x for pointwise convolution and
+   The explicit x86 speed gate requires 1.35x for pointwise convolution and
    inference, 1.10x for depthwise convolution and 1.05x for each complete
    pipeline relative to baseline. Standalone resize, blur and replacement
    timings are reported separately.

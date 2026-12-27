@@ -48,6 +48,9 @@ if(DSEG_BUILD_TESTS OR DSEG_BUILD_BENCH OR DSEG_ENABLE_TEST_HOOKS)
 endif()
 
 string(TOLOWER "${CMAKE_SYSTEM_PROCESSOR}" _arch)
+if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+    string(TOLOWER "${CMAKE_OSX_ARCHITECTURES}" _arch)
+endif()
 if(EMSCRIPTEN)
     target_compile_options(dseg PRIVATE -msimd128)
 elseif(_arch MATCHES "^(x86_64|amd64)$" AND NOT CMAKE_OSX_ARCHITECTURES MATCHES "arm64"
@@ -106,8 +109,26 @@ elseif(_arch MATCHES "^(x86_64|amd64)$" AND NOT CMAKE_OSX_ARCHITECTURES MATCHES 
             endif()
         endif()
     endif()
-elseif(_arch STREQUAL "arm64")
+elseif(_arch MATCHES "^(arm64|aarch64)$" OR ANDROID_ABI STREQUAL "arm64-v8a")
     set(_arch aarch64)
+    if((APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID) AND NOT MSVC)
+        # Enable only the extension checked at runtime, even with a native CPU or LTO in the parent.
+        set_source_files_properties(${_baseline} PROPERTIES COMPILE_OPTIONS "-mcpu=generic;-march=armv8-a;-fno-lto")
+        cmake_push_check_state(RESET)
+        set(CMAKE_REQUIRED_FLAGS "-mcpu=generic -march=armv8-a+dotprod -fno-lto")
+        check_cxx_source_compiles("
+            #include <arm_neon.h>
+            int32x4_t f(int32x4_t a, int8x16_t b, int8x16_t c) { return vdotq_s32(a, b, c); }
+            int main() { return 0; }
+        " DSEG_CXX_HAS_DOTPROD)
+        cmake_pop_check_state()
+        if(DSEG_CXX_HAS_DOTPROD)
+            target_sources(dseg PRIVATE src/effects_simd_dotprod.cpp)
+            target_compile_definitions(dseg PRIVATE DSEG_HAVE_DOTPROD=1)
+            set_source_files_properties(src/effects_simd_dotprod.cpp PROPERTIES
+                COMPILE_OPTIONS "-mcpu=generic;-march=armv8-a+dotprod;-fno-lto")
+        endif()
+    endif()
 endif()
 
 if(DSEG_ENABLE_SANITIZERS AND DSEG_ENABLE_TSAN)
@@ -157,7 +178,7 @@ if(DSEG_BUILD_TESTS)
         target_link_libraries(test_${test} PRIVATE Threads::Threads)
         add_test(NAME dseg_${test} COMMAND test_${test})
     endforeach()
-    if(UNIX AND NOT APPLE AND _arch MATCHES "^(x86_64|aarch64)$" AND
+    if(UNIX AND (_arch STREQUAL "aarch64" OR (NOT APPLE AND _arch STREQUAL "x86_64")) AND
        NOT DSEG_ENABLE_SANITIZERS AND NOT DSEG_ENABLE_TSAN)
         find_program(DSEG_OBJDUMP NAMES objdump llvm-objdump)
         if(Python3_FOUND AND DSEG_OBJDUMP)
@@ -170,6 +191,9 @@ if(DSEG_BUILD_TESTS)
             endif()
             if(_dseg_have_avx512_vnni)
                 list(APPEND _isa_cmd --expect-avx512-vnni)
+            endif()
+            if(_arch STREQUAL "aarch64" AND DSEG_CXX_HAS_DOTPROD)
+                list(APPEND _isa_cmd --expect-dotprod)
             endif()
             add_test(NAME dseg_isa_check COMMAND ${_isa_cmd})
         else()

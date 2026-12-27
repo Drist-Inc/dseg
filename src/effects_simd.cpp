@@ -16,7 +16,12 @@
 #include <cpuid.h>
 #endif
 #elif defined(__aarch64__) || defined(_M_ARM64)
-#include <arm_neon.h>
+#if defined(DSEG_HAVE_DOTPROD) && defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(DSEG_HAVE_DOTPROD) && defined(__linux__)
+#include <asm/hwcap.h>
+#include <sys/auxv.h>
+#endif
 #elif defined(__wasm_simd128__)
 #include <wasm_simd128.h>
 #endif
@@ -1423,18 +1428,6 @@ namespace dseg::detail {
 
 #elif defined(__aarch64__) || defined(_M_ARM64)
 
-        inline float32x4_t apply_act_neon(float32x4_t v, FusedActivation act) noexcept {
-            if (act == FusedActivation::Relu)
-                return vmaxq_f32(v, vdupq_n_f32(0.0F));
-            if (act == FusedActivation::HardSwish) {
-                const float32x4_t hs =
-                    vminq_f32(vmaxq_f32(vfmaq_f32(vdupq_n_f32(0.5F), v, vdupq_n_f32(kInvSix)), vdupq_n_f32(0.0F)),
-                              vdupq_n_f32(1.0F));
-                return vmulq_f32(v, hs);
-            }
-            return v;
-        }
-
         bool all_finite_neon(const float* data, size_t count) {
             const uint32x4_t exp_mask = vdupq_n_u32(0x7F800000u);
             uint32x4_t bad = vdupq_n_u32(0);
@@ -1947,6 +1940,117 @@ namespace dseg::detail {
             }
         }
 
+        inline float32x4_t unit_neon(float32x4_t x) { return vminq_f32(vmaxq_f32(x, vdupq_n_f32(0)), vdupq_n_f32(1)); }
+
+        inline float32x4_t bytes_neon(uint8x8_t bytes, int half) {
+            const auto v = vmovl_u8(bytes);
+            return vcvtq_f32_u32(vmovl_u16(half ? vget_high_u16(v) : vget_low_u16(v)));
+        }
+
+        void eval_guided_mask_row_q15_neon(const uint8_t* fg,
+                                           const float* a0,
+                                           const float* a1,
+                                           const float* b0,
+                                           const float* b1,
+                                           float wy,
+                                           int width,
+                                           int16_t* dst) {
+            int x = 0;
+            for (; x <= width - 8; x += 8) {
+                const auto rgb = vld4_u8(fg + static_cast<size_t>(x) * 4);
+                for (int half = 0; half < 2; ++half) {
+                    const int i = x + 4 * half;
+                    auto interp = [&](const float* p, const float* q) {
+                        const auto v = vld1q_f32(p + i);
+                        return vfmaq_n_f32(v, vsubq_f32(vld1q_f32(q + i), v), wy);
+                    };
+                    const auto a = interp(a0, a1);
+                    const auto b = interp(b0, b1);
+                    auto luma = vmulq_n_f32(bytes_neon(rgb.val[0], half), kLumaR);
+                    luma = vfmaq_n_f32(luma, bytes_neon(rgb.val[1], half), kLumaG);
+                    luma = vfmaq_n_f32(luma, bytes_neon(rgb.val[2], half), kLumaB);
+                    const auto alpha = unit_neon(vfmaq_f32(b, a, luma));
+                    const auto q = vfmaq_n_f32(vdupq_n_f32(0.5F), alpha, 32767.0F);
+                    vst1_s16(dst + i, vmovn_s32(vcvtq_s32_f32(q)));
+                }
+            }
+            if (x < width)
+                eval_guided_mask_row_q15_scalar(fg + static_cast<size_t>(x) * 4,
+                                                a0 + x,
+                                                a1 + x,
+                                                b0 + x,
+                                                b1 + x,
+                                                wy,
+                                                width - x,
+                                                dst + x);
+        }
+
+        template<bool Blur>
+        void composite_cached_neon(const uint8_t* fg,
+                                   uint8_t* dst,
+                                   int width,
+                                   const int16_t* m0,
+                                   const int16_t* m1,
+                                   float wy,
+                                   const uint8_t* bg0,
+                                   const uint8_t* bg1,
+                                   float bg_wy) {
+            int x = 0;
+            for (; x <= width - 8; x += 8) {
+                const size_t px = static_cast<size_t>(x) * 4;
+                const auto front = vld4_u8(fg + px);
+                const auto back = vld4_u8(bg0 + px);
+                uint8x8x4_t next{}, out;
+                if constexpr (Blur)
+                    next = vld4_u8(bg1 + px);
+                float32x4_t alpha[2];
+                for (int half = 0; half < 2; ++half) {
+                    auto mask = [&](const int16_t* row) {
+                        return vmulq_n_f32(vcvtq_f32_s32(vmovl_s16(vld1_s16(row + x + half * 4))), 1.F / 32767.F);
+                    };
+                    const auto a = mask(m0);
+                    alpha[half] = unit_neon(vfmaq_n_f32(a, vsubq_f32(mask(m1), a), wy));
+                }
+                for (int c = 0; c < 3; ++c) {
+                    auto blend = [&](int half) {
+                        auto bg = bytes_neon(back.val[c], half);
+                        if constexpr (Blur)
+                            bg = vfmaq_n_f32(bg, vsubq_f32(bytes_neon(next.val[c], half), bg), bg_wy);
+                        const auto v = vfmaq_f32(bg, alpha[half], vsubq_f32(bytes_neon(front.val[c], half), bg));
+                        return vqmovn_u32(vcvtq_u32_f32(vaddq_f32(v, vdupq_n_f32(0.5F))));
+                    };
+                    out.val[c] = vqmovn_u16(vcombine_u16(blend(0), blend(1)));
+                }
+                out.val[3] = vdup_n_u8(255);
+                vst4_u8(dst + px, out);
+            }
+            if (x < width) {
+                const size_t px = static_cast<size_t>(x) * 4;
+                if constexpr (Blur)
+                    composite_cached_blur_row_scalar(fg + px,
+                                                     dst + px,
+                                                     width - x,
+                                                     m0 + x,
+                                                     m1 + x,
+                                                     wy,
+                                                     bg0 + px,
+                                                     bg1 + px,
+                                                     bg_wy);
+                else
+                    composite_cached_replace_row_scalar(fg + px, bg0 + px, dst + px, width - x, m0 + x, m1 + x, wy);
+            }
+        }
+
+        void composite_cached_replace_row_neon(const uint8_t* fg,
+                                               const uint8_t* bg,
+                                               uint8_t* dst,
+                                               int width,
+                                               const int16_t* m0,
+                                               const int16_t* m1,
+                                               float wy) {
+            composite_cached_neon<false>(fg, dst, width, m0, m1, wy, bg, nullptr, 0);
+        }
+
         const EffectsOps kBaselineOps{
             &all_finite_neon,
             &horizontal_blur_rgb_scalar,
@@ -1973,10 +2077,10 @@ namespace dseg::detail {
             &normalize_blur_rgb_scalar,
             &upsample_mask_row_q15_scalar,
             &upsample_rgb_row_u8_scalar,
-            &composite_cached_blur_row_scalar,
-            &composite_cached_replace_row_scalar,
+            &composite_cached_neon<true>,
+            &composite_cached_replace_row_neon,
             &upsample_f32_row_scalar,
-            &eval_guided_mask_row_q15_scalar,
+            &eval_guided_mask_row_q15_neon,
         };
 
 #elif defined(__wasm_simd128__)
@@ -2429,6 +2533,26 @@ namespace dseg::detail {
         }
     }
 
+#ifdef DSEG_HAVE_DOTPROD
+    const EffectsOps& get_dotprod_ops(const EffectsOps& baseline) noexcept;
+#endif
+
+    bool cpu_supports_dotprod() noexcept {
+#if defined(DSEG_HAVE_DOTPROD) && defined(__APPLE__)
+        static const bool supported = [] {
+            int value = 0;
+            size_t size = sizeof(value);
+            return sysctlbyname("hw.optional.arm.FEAT_DotProd", &value, &size, nullptr, 0) == 0 && value == 1;
+        }();
+        return supported;
+#elif defined(DSEG_HAVE_DOTPROD) && defined(__linux__) && defined(HWCAP_ASIMDDP)
+        static const bool supported = (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
+        return supported;
+#else
+        return false;
+#endif
+    }
+
     bool cpu_supports_avx2_fma() noexcept {
         static constinit std::atomic<int> supported{-1};
         int value = supported.load(std::memory_order_acquire);
@@ -2478,6 +2602,8 @@ namespace dseg::detail {
         const auto requested = get_simd_backend_override();
         if (requested == SimdBackend::Scalar || requested == SimdBackend::Baseline)
             return requested;
+        if (requested == SimdBackend::DotProd)
+            return cpu_supports_dotprod() ? SimdBackend::DotProd : SimdBackend::Baseline;
         if (requested == SimdBackend::Avx2)
             return cpu_supports_avx2_fma() ? SimdBackend::Avx2 : SimdBackend::Baseline;
         if (requested == SimdBackend::Avx512)
@@ -2489,6 +2615,8 @@ namespace dseg::detail {
                        : (cpu_supports_avx512() ? SimdBackend::Avx512
                                                 : (cpu_supports_avx2_fma() ? SimdBackend::Avx2 : SimdBackend::Baseline));
 #endif
+        if (cpu_supports_dotprod())
+            return SimdBackend::DotProd;
         if (cpu_supports_avx512_vnni())
             return SimdBackend::Avx512Vnni;
         if (cpu_supports_avx512())
@@ -2498,6 +2626,10 @@ namespace dseg::detail {
 
     const EffectsOps& get_effects_ops() noexcept {
         const auto backend = active_simd_backend();
+#ifdef DSEG_HAVE_DOTPROD
+        if (backend == SimdBackend::DotProd)
+            return get_dotprod_ops(kBaselineOps);
+#endif
 #ifdef DSEG_X86_RTCD
 #ifdef DSEG_HAVE_AVX512_VNNI
         if (backend == SimdBackend::Avx512Vnni)

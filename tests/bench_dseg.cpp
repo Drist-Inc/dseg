@@ -21,6 +21,11 @@ namespace {
 
     void measure(const char* label, int iterations, double minimum, auto run) {
         std::vector<SimdBackend> archs{SimdBackend::Baseline};
+#if defined(__aarch64__) || defined(_M_ARM64)
+        archs.insert(archs.begin(), SimdBackend::Scalar);
+        if (cpu_supports_dotprod())
+            archs.push_back(SimdBackend::DotProd);
+#endif
         if (cpu_supports_avx2_fma())
             archs.push_back(SimdBackend::Avx2);
         if (cpu_supports_avx512())
@@ -48,7 +53,7 @@ namespace {
         if (count >= 2) {
             const double speedup = samples[0][1] / samples[1][1];
             std::printf(" %12.2f %8.2fx", samples[1][1], speedup);
-            if (enforce && speedup < minimum) {
+            if (enforce && archs[1] == SimdBackend::Avx2 && speedup < minimum) {
                 std::fprintf(stderr, "[FAIL] %s AVX2 %.3fx below %.2fx\n", label, speedup, minimum);
                 failed = true;
             }
@@ -57,7 +62,7 @@ namespace {
             const double sp512 = samples[0][1] / samples[2][1];
             const double vs_avx2 = samples[1][1] / samples[2][1];
             std::printf(" %12.2f %8.2fx (%4.2fx)", samples[2][1], sp512, vs_avx2);
-            if (enforce && sp512 < minimum) {
+            if (enforce && archs[2] == SimdBackend::Avx512 && sp512 < minimum) {
                 std::fprintf(stderr, "[FAIL] %s AVX-512 %.3fx below %.2fx\n", label, sp512, minimum);
                 failed = true;
             }
@@ -92,6 +97,12 @@ int main(int argc, char** argv) {
         for (float& x : *buffer) x = float(rng() % 1000) / 1000.F;
     Compositor comp;
     std::puts("1080p CPU microseconds/call, median of 3 interleaved rounds, 5 warmups per round");
+#if defined(__aarch64__) || defined(_M_ARM64)
+    std::printf("%-24s %12s %12s %9s", "Workload", "Scalar", "NEON", "vs Scalar");
+    if (cpu_supports_dotprod())
+        std::printf(" %12s %16s", "NEON+DotProd", "vs Scalar (NEON)");
+    std::puts("");
+#else
     if (cpu_supports_avx512_vnni())
         std::printf("%-24s %12s %12s %9s %12s %16s %12s %16s\n",
                     "Workload",
@@ -107,6 +118,7 @@ int main(int argc, char** argv) {
                     "Workload", "Baseline", "AVX2+FMA", "vs Base", "AVX-512", "vs Base (vs2)");
     else
         std::printf("%-24s %12s %12s %9s\n", "Workload", "Baseline", "AVX2+FMA", "Speedup");
+#endif
     measure("1x1 conv 32 to 64", 100, 1.35, [&](const EffectsOps& ops, int i) {
         ops.conv1x1_nchw(input.data(), weights.data(), nullptr, out.data(), 32, 64, 64 * 36, FusedActivation::Relu);
         return out[i];

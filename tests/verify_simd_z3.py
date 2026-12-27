@@ -381,6 +381,14 @@ def q8_dot():
           z.If(centered < 0, -z.ZeroExt(1, mag), z.ZeroExt(1, mag)),
           z.If(centered < 0, -z.SignExt(1, mag), z.SignExt(1, mag)))
 
+    # One SDOT term with a wrapping accumulator. The correction distributes over all terms.
+    w = z.BitVec("sdot_weight", 8)
+    acc = z.BitVec("sdot_acc", 32)
+    weight = z.SignExt(24, w)
+    product = z.SignExt(24, centered) * weight
+    prove("SDOT centering modulo 2^32", acc + z.ZeroExt(24, x) * weight,
+          acc + product + (weight << 7), acc + product)
+
     # Each maddubs pair is widened by maddwd with ones. Restoring 128 times
     # the weight sum commutes with adding the pairs in int32.
     xs = z.Ints("x0 x1")
@@ -511,6 +519,9 @@ def compute_khash(archive: str, objdump: str) -> str:
             comment_sub = COMMENT_RE.sub
             hex_sub = HEX_ADDR_RE.sub
             for line in asm.splitlines():
+                if match := OBJECT_HEADER_RE.match(line):
+                    cur_hash = member_hashes[match[1]]
+                    continue
                 if "\t" in line:
                     if cur_hash is None:
                         continue
@@ -525,9 +536,6 @@ def compute_khash(archive: str, objdump: str) -> str:
                             insn = hex_sub("0x?", insn)
                         cur_hash.update(f"{raw_hex}|{insn.lower()}\n".encode())
                     continue
-                if match := OBJECT_HEADER_RE.match(line):
-                    cur_hash = member_hashes[match[1]]
-                    continue
                 if cur_hash is not None and (match := SYMBOL_HEADER_RE.match(line)):
                     cur_hash.update(f"@{match[1]}\n".encode())
             for name in sorted(member_hashes.keys()):
@@ -537,7 +545,8 @@ def compute_khash(archive: str, objdump: str) -> str:
     else:
         src_dir = Path(__file__).resolve().parent.parent / "src"
         for name in ("effects_simd.cpp", "effects_simd_common.hpp", "effects_simd_avx2.cpp",
-                     "effects_simd_avx512.cpp", "effects_simd_avx512_vnni.cpp", "compositor.cpp", "segmenter.cpp"):
+                     "effects_simd_avx512.cpp", "effects_simd_avx512_vnni.cpp", "effects_simd_dotprod.cpp",
+                     "compositor.cpp", "segmenter.cpp"):
             p = src_dir / name
             if p.is_file():
                 h.update(f"{name}:".encode())

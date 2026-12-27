@@ -100,6 +100,25 @@ namespace {
         }
     }
 
+    void q8_relu_overflow() {
+        const float input[] = {0.F, std::numeric_limits<float>::max()};
+        const float weight = 65504.F;
+        int8_t packed[4];
+        float scale;
+        int32_t sum;
+        pack_conv1x1_weights_q8(&weight, 1, 1, packed, &scale, &sum);
+        Vec<uint8_t> scratch(conv1x1_q8_scratch_bytes(1, 2));
+        for (auto backend : backends()) {
+            set_simd_backend_override(backend);
+            float output[] = {nan_value, nan_value};
+            get_effects_ops().conv1x1_q8_nchw(
+                input, packed, &scale, &sum, nullptr, scratch.data(), output, 1, 1, 2, FusedActivation::Relu);
+            // The effective scale overflows, so the zero dot gives NaN before ReLU.
+            CHECK(output[0] == 0.F);
+            CHECK(output[1] == std::numeric_limits<float>::infinity());
+        }
+    }
+
     Results inference(std::span<const std::byte> bytes, int frames, Segmenter::Options opts = {}) {
         auto seg = Segmenter::create(bytes, opts);
         CHECK(seg);
@@ -314,7 +333,8 @@ namespace {
 
 int main() {
     q8_extremes(19, 11, 257); // All u8 values, both saturation directions and all three tails.
-    q8_extremes(67000, 2, 2); // Wrap the int32 accumulator in both directions.
+    q8_extremes(67000, 9, 9); // Wrap the int32 accumulator in both directions.
+    q8_relu_overflow();
     differential_kernels();
     auto bytes = model();
     Results reference, reference_q8, reference_q8_avx512, filtered;
@@ -346,6 +366,8 @@ int main() {
         }
         const float q8_mae = static_cast<float>(q8_sum / static_cast<double>(reference_q8.masks.size()));
         CHECK(q8_mae <= 2.e-2F);
+        if (backend == SimdBackend::DotProd)
+            CHECK(reference_q8.masks == prediction_q8.masks);
         if (backend == SimdBackend::Avx512Vnni && !reference_q8_avx512.masks.empty())
             compare("inference_q8_vnni_vs_avx512", reference_q8_avx512.masks, prediction_q8.masks, 5.e-4F);
         float filter_delta = compare("guidance", filtered.masks, sequence.masks, 5.e-4F);

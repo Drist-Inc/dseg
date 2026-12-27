@@ -49,11 +49,13 @@ int main() {
     CHECK(avx512_vnni == (avx512 && vnni));
     std::puts("CPUID and XCR0 agree with /proc/cpuinfo");
 #endif
-    const auto automatic = avx512_vnni ? SimdBackend::Avx512Vnni
-                                       : (avx512 ? SimdBackend::Avx512 : (avx ? SimdBackend::Avx2 : SimdBackend::Baseline));
+    const bool dotprod = cpu_supports_dotprod();
+    const auto x86 = avx512_vnni ? SimdBackend::Avx512Vnni
+                                 : (avx512 ? SimdBackend::Avx512 : (avx ? SimdBackend::Avx2 : SimdBackend::Baseline));
+    const auto automatic = dotprod ? SimdBackend::DotProd : x86;
     CHECK(get_simd_backend_override() == SimdBackend::Auto);
     CHECK(active_simd_backend() == automatic);
-    CHECK((&get_baseline_ops() != tables[0]) == (avx || avx512 || avx512_vnni));
+    CHECK((&get_baseline_ops() != tables[0]) == (avx || dotprod));
     set_simd_backend_override(SimdBackend::Scalar);
     CHECK(&get_effects_ops() == &get_scalar_ops());
     set_simd_backend_override(SimdBackend::Baseline);
@@ -68,10 +70,14 @@ int main() {
     CHECK(active_simd_backend() == (avx512 ? SimdBackend::Avx512 : (avx ? SimdBackend::Avx2 : SimdBackend::Baseline)));
     CHECK(get_effects_ops().conv1x1_q8_nchw == avx2_q8);
     set_simd_backend_override(SimdBackend::Avx512Vnni);
-    CHECK(active_simd_backend() == automatic && &get_effects_ops() == tables[0]);
+    CHECK(active_simd_backend() == x86);
+    CHECK(dotprod || &get_effects_ops() == tables[0]);
+    set_simd_backend_override(SimdBackend::DotProd);
+    CHECK(active_simd_backend() == (dotprod ? SimdBackend::DotProd : SimdBackend::Baseline));
+    CHECK(&get_effects_ops() == (dotprod ? tables[0] : &get_baseline_ops()));
     const auto auto_q8 = tables[0]->conv1x1_q8_nchw;
-    CHECK(auto_q8 && (auto_q8 != avx2_q8) == avx512_vnni);
-    CHECK((auto_q8 != scalar_q8) == avx);
+    CHECK(auto_q8 && (auto_q8 != avx2_q8) == (avx512_vnni || dotprod));
+    CHECK((auto_q8 != scalar_q8) == (avx || dotprod));
     set_simd_backend_override(SimdBackend::Auto);
     CHECK(&get_effects_ops() == tables[0]);
     for (size_t i = 0; i < workers.size(); ++i) {
@@ -88,5 +94,7 @@ int main() {
     for (auto& worker : workers) worker.join();
     CHECK(get_simd_backend_override() == SimdBackend::Auto);
     std::printf("4 cold-start workers passed, auto selected %s\n",
-                avx512_vnni ? "AVX-512-VNNI" : (avx512 ? "AVX-512F+VL" : (avx ? "AVX2+FMA" : "baseline")));
+                dotprod       ? "NEON+DotProd"
+                : avx512_vnni ? "AVX-512-VNNI"
+                              : (avx512 ? "AVX-512F+VL" : (avx ? "AVX2+FMA" : "baseline")));
 }

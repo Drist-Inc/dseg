@@ -36,8 +36,9 @@ RAW_INSN_LINE_RE = re.compile(
 #   "  12a:  4e22cc20   fmla v0.4s, v1.4s, v2.4s"
 AARCH64_INSN_LINE_RE = re.compile(
     r"^\s*[0-9a-fA-F]+:\s+((?:[0-9a-fA-F]{2}\s*){4})\s+"
-    r"(\(bad\)|<unknown>|[a-zA-Z][a-zA-Z0-9_.]*)(?:\s+(.*))?$"
+    r"(\(bad\)|<unknown>|\.inst|[a-zA-Z][a-zA-Z0-9_.]*)(?:\s+(.*))?$"
 )
+AARCH64_UNDECODED = {"(bad)", "<unknown>", ".inst"}
 
 XMM_RE = re.compile(r"\bxmm\d+\b")
 YMM_RE = re.compile(r"\bymm\d+\b")
@@ -190,7 +191,7 @@ LEGACY_PREFIX_BYTES = {
     0x26, 0x2E, 0x36, 0x3E, 0x64, 0x65, 0x66, 0x67, 0xF0, 0xF2, 0xF3,
 }
 
-AARCH64_NEON_OP_RE = re.compile(r"\bv\d+\.(?:16b|8b|8h|4h|4s|2s|2d)\b")
+AARCH64_NEON_OP_RE = re.compile(r"\bv\d+\b")
 
 
 def decode_encoding_prefix(raw_bytes):
@@ -360,6 +361,10 @@ def compute_asm_khash(asm_text: str, extra_chunks):
     comment_sub = COMMENT_RE.sub
     hex_sub = HEX_ADDR_RE.sub
     for line in asm_text.splitlines():
+        if match := OBJECT_HEADER_RE.match(line):
+            obj = match[1]
+            cur_hash = member_hashes[obj]
+            continue
         if "\t" in line:
             if cur_hash is None:
                 continue
@@ -373,10 +378,6 @@ def compute_asm_khash(asm_text: str, extra_chunks):
                 if "0x" in insn or "0X" in insn:
                     insn = hex_sub("0x?", insn)
                 cur_hash.update(f"{raw_hex}|{insn.lower()}\n".encode())
-            continue
-        if match := OBJECT_HEADER_RE.match(line):
-            obj = match[1]
-            cur_hash = member_hashes[obj]
             continue
         if cur_hash is not None and (match := SYMBOL_HEADER_RE.match(line)):
             cur_hash.update(f"@{match[1]}\n".encode())
@@ -406,7 +407,12 @@ def write_cache_atomic(cache_path: Path, payload: dict):
 
 
 def run_self_test() -> int:
-    """Verify classify_x86 and dispatch contract checks on synthetic raw-byte mutants."""
+    """Verify instruction and dispatch checks on synthetic mutants."""
+    match = AARCH64_INSN_LINE_RE.match("  10: 4e82a420   .inst 0x4e82a420 // undefined")
+    if not match or match[2] not in AARCH64_UNDECODED:
+        sys.stderr.write("[FAIL] check_isa self-test: missed undecoded ARM instruction\n")
+        return 1
+
     cases = [
         ("avx2", [0xc5, 0xfd, 0xdb, 0xc1], "vpand", "%ymm1,%ymm0,%ymm0", "",
          {"avx2": True, "avx512": False, "avx512bw": False, "avx512dq": False}),
@@ -506,7 +512,7 @@ def check(args):
         script_bytes = Path(__file__).read_bytes()
         extra = [
             script_bytes,
-            f"arch={args.arch};512={args.expect_avx512};vnni={args.expect_avx512_vnni}".encode(),
+            f"arch={args.arch};dotprod={args.expect_dotprod};512={args.expect_avx512};vnni={args.expect_avx512_vnni}".encode(),
             dispatch_text.encode("utf-8"),
         ]
         khash = compute_asm_khash(asm, extra)
@@ -544,6 +550,10 @@ def check(args):
     avx = "effects_simd_avx2.cpp.o"
     avx512 = "effects_simd_avx512.cpp.o"
     avx512_vnni = "effects_simd_avx512_vnni.cpp.o"
+    dotprod = "effects_simd_dotprod.cpp.o"
+    if arm and args.expect_dotprod:
+        required[dotprod] = ("conv1x1_q8_nchw_dotprod",)
+        required["effects_simd.cpp.o"] += ("cpu_supports_dotprod",)
     if not arm:
         required[avx] = ("get_avx2_ops", "conv1x1_q8_nchw_avx2")
         if args.expect_avx512:
@@ -571,7 +581,14 @@ def check(args):
             continue
         if arm:
             _, mn, operands = match.groups("")
-            flags = {"neon": AARCH64_NEON_OP_RE.search(operands), "bad": mn in ("(bad)", "<unknown>")}
+            # Apple attaches vector shapes to mnemonics (sdot.4s), GNU to operands (v0.4s).
+            op = mn.split(".")[0]
+            flags = {
+                "neon": AARCH64_NEON_OP_RE.search(operands),
+                "dotprod": op in ("sdot", "udot"),
+                "i8mm": op in ("usdot", "sudot", "smmla", "ummla", "usmmla"),
+                "bad": mn in AARCH64_UNDECODED,
+            }
         else:
             raw, prefix, mn, operands = match.groups("")
             flags = classify_x86(bytes.fromhex(raw), mn, operands, prefix)
@@ -591,6 +608,11 @@ def check(args):
         need = ["total"]
         forbidden = ["bad"]
         if arm:
+            forbidden.append("i8mm")
+            if obj == dotprod and args.expect_dotprod:
+                need.append("dotprod")
+            else:
+                forbidden.append("dotprod")
             if obj == "effects_simd.cpp.o":
                 need.append("neon")
         else:
@@ -636,6 +658,7 @@ if __name__ == "__main__":
     parser.add_argument("--objdump", default="objdump")
     parser.add_argument("--archive")
     parser.add_argument("--arch", choices=("x86_64", "aarch64"), default="x86_64")
+    parser.add_argument("--expect-dotprod", action="store_true")
     parser.add_argument("--expect-avx512", action="store_true")
     parser.add_argument("--expect-avx512-vnni", action="store_true")
     parser.add_argument("--dispatch-source", default="")

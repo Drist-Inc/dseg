@@ -1,0 +1,97 @@
+# Declarative binary ISA purity policy for dseg (consumed by simd-verify).
+
+[x86_64]
+
+[[x86_64.tu]]
+match = "effects_simd_avx512_vnni.cpp.o"
+required = true
+when_flag = "expect_avx512_vnni"
+require = ["avx512", "vnni_evex", "vzeroupper"]
+forbid = ["bmi", "aes", "vnni_vex", "sse42", "avx512bw", "avx512dq", "legacy_sse"]
+require_symbols = ["get_avx512_vnni_ops"]
+
+[[x86_64.tu]]
+match = "effects_simd_avx512.cpp.o"
+required = true
+when_flag = "expect_avx512"
+require = ["avx512", "fma", "vzeroupper"]
+forbid = ["bmi", "aes", "vnni_vex", "sse42", "avx512bw", "avx512dq", "vnni_evex", "legacy_sse"]
+require_symbols = ["get_avx512_ops"]
+
+[[x86_64.tu]]
+match = "effects_simd_avx2.cpp.o"
+required = true
+require = ["avx2", "fma", "vzeroupper"]
+forbid = ["bmi", "aes", "vnni_vex", "sse42", "avx512", "avx512bw", "avx512dq", "vnni_evex", "legacy_sse"]
+require_mnemonics = ["vpmaddubsw", "vpmaddwd"]
+require_symbols = ["get_avx2_ops", "conv1x1_q8_nchw_avx2"]
+
+[[x86_64.tu]]
+match = "effects_simd.cpp.o"
+required = true
+forbid = ["bmi", "aes", "vnni_vex", "sse42", "sse3", "ssse3", "sse41", "avx", "avx2", "fma", "avx512", "avx512bw", "avx512dq", "vnni_evex", "vzeroupper"]
+require_symbols = [
+    "cpu_supports_avx2_fma",
+    "get_effects_ops",
+    "active_simd_backend",
+    "set_simd_backend_override",
+    "get_simd_backend_override",
+    "get_baseline_ops",
+    "get_scalar_ops",
+]
+
+[[x86_64.tu]]
+match = "segmenter.cpp.o"
+required = true
+forbid = ["bmi", "aes", "vnni_vex", "sse42", "sse3", "ssse3", "sse41", "avx", "avx2", "fma", "avx512", "avx512bw", "avx512dq", "vnni_evex", "vzeroupper"]
+require_symbols = ["Segmenter"]
+
+[[x86_64.tu]]
+match = "compositor.cpp.o"
+required = true
+forbid = ["bmi", "aes", "vnni_vex", "sse42", "sse3", "ssse3", "sse41", "avx", "avx2", "fma", "avx512", "avx512bw", "avx512dq", "vnni_evex", "vzeroupper"]
+require_symbols = ["Compositor"]
+
+[[x86_64.tu]]
+default = true
+forbid = ["bmi", "aes", "vnni_vex", "sse42", "sse3", "ssse3", "sse41", "avx", "avx2", "fma", "avx512", "avx512bw", "avx512dq", "vnni_evex", "vzeroupper"]
+
+[aarch64]
+
+[[aarch64.tu]]
+match = "effects_simd_dotprod.cpp.o"
+required = true
+when_flag = "expect_dotprod"
+require = ["dotprod"]
+forbid = ["i8mm"]
+require_symbols = ["conv1x1_q8_nchw_dotprod"]
+
+[[aarch64.tu]]
+match = "effects_simd.cpp.o"
+required = true
+require = ["neon"]
+forbid = ["i8mm", "dotprod"]
+require_symbols = [
+    "get_effects_ops",
+    "active_simd_backend",
+    "set_simd_backend_override",
+    "get_simd_backend_override",
+    "get_baseline_ops",
+    "get_scalar_ops",
+]
+
+[[aarch64.tu]]
+match = "segmenter.cpp.o"
+required = true
+forbid = ["i8mm", "dotprod"]
+require_symbols = ["Segmenter"]
+
+[[aarch64.tu]]
+match = "compositor.cpp.o"
+required = true
+forbid = ["i8mm", "dotprod"]
+require_symbols = ["Compositor"]
+
+[[aarch64.tu]]
+default = true
+forbid = ["i8mm", "dotprod"]

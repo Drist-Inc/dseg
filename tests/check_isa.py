@@ -2,7 +2,7 @@
 """Check raw x86/AArch64 instruction prefixes, SIMD boundaries, dispatch contract, and symbols in libdseg.a.
 
 Thin project adapter over the unified `simd_verify` package (auto-falls back to
-`tests/_vendor/simd_verify`).
+`tests/_vendor/simd-verify/src/simd_verify`).
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 TESTS_DIR = Path(__file__).resolve().parent
-VENDOR_DIR = TESTS_DIR / "_vendor"
+VENDOR_DIR = TESTS_DIR / "_vendor" / "simd-verify" / "src"
 if str(VENDOR_DIR) not in sys.path:
     sys.path.append(str(VENDOR_DIR))
 
